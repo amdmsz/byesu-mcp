@@ -1,8 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "io.github.amdmsz/byesu-mcp",
-  "description": "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 31 API error troubleshooting guides, and AI client setup docs.",
-  "version": "0.1.0",
+  "description": "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 31 API error guides, model comparisons, and AI client setup.",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/amdmsz/byesu-mcp",
     "source": "github"
@@ -11,7 +11,7 @@
   "documentationUrl": "https://docs.byesu.com/en/",
   "transport": {
     "type": "stdio",
-    "command": "python3",
-    "args": ["byesu_mcp.py"]
+    "command": "uvx",
+    "args": ["--from", "git+https://github.com/amdmsz/byesu-mcp", "byesu-mcp"]
   }
 }

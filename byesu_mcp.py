@@ -2,20 +2,21 @@
 """byesu-mcp: Lightweight, zero-dependency read-only MCP server for byesu.com & docs.byesu.com.
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only.
-Exposes four read-only developer tools:
+Exposes five read-only developer tools:
   - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
   - lookup_api_error: fetches code-level troubleshooting guides via Accept: text/markdown
-  - get_client_setup: fetches client integration guides (Claude Code, Cursor, Cline, Aider, Codex, OpenCode, etc.)
-  - get_gateway_overview: fetches byesu.com/llms.txt and /.well-known/agent-card.json
+  - compare_models: fetches side-by-side LLM & gateway comparison guides via Accept: text/markdown
+  - get_client_setup: fetches client integration guides (Claude Code, Cursor, Cline, Dify, n8n, etc.)
+  - get_gateway_overview: fetches byesu.com/llms.txt
 """
 import json
 import sys
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.0"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.1.0 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.2.0 (+https://byesu.com)"
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -51,6 +52,23 @@ ERROR_CATALOG = [
     ("codex-cli-custom-provider-errors", "codex cli config.toml wire_api provider errors"),
 ]
 
+COMPARE_CATALOG = [
+    ("claude-opus-5-5-vs-gpt-6-2", "claude opus 5.5 vs gpt 6.2 sol astra coding flagship"),
+    ("claude-sonnet-5-5-vs-deepseek-v4", "claude sonnet 5.5 vs deepseek v4 pro flash"),
+    ("claude-opus-5-5-vs-gemini-4-argon", "claude opus 5.5 vs gemini 4 argon 1m multimodal"),
+    ("claude-opus-5-5-vs-gpt-6-1-sol", "claude opus 5.5 vs gpt 6.1 sol"),
+    ("claude-opus-5-5-vs-sonnet-5-5", "claude opus 5.5 vs sonnet 5.5"),
+    ("gpt-6-1-sol-vs-gpt-6-astra", "gpt 6.1 sol vs gpt 6 astra"),
+    ("image-video-api-pricing", "image generation api pricing gpt-image-2 nano banana 4k"),
+    ("byesu-vs-openrouter", "byesu vs openrouter gateway fee caching"),
+    ("openrouter-alternatives", "openrouter alternatives gateway comparison"),
+    ("claude-code-api-gateways", "claude code third party api gateways messages"),
+    ("byesu-vs-litellm", "byesu vs litellm"),
+    ("byesu-vs-requesty", "byesu vs requesty"),
+    ("byesu-vs-vercel-ai-gateway", "byesu vs vercel ai gateway"),
+    ("byesu-vs-portkey", "byesu vs portkey"),
+]
+
 CLIENT_SLUGS = {
     "claude-code": "claude-cli",
     "claude-cli": "claude-cli",
@@ -64,6 +82,17 @@ CLIENT_SLUGS = {
     "kilocode": "kilo-code",
     "chatbox": "chatbox",
     "immersive-translate": "immersive-translate",
+    "dify": "dify",
+    "n8n": "n8n",
+    "lobechat": "lobechat",
+    "lobe-chat": "lobechat",
+    "lobehub": "lobechat",
+    "open-webui": "open-webui",
+    "openwebui": "open-webui",
+    "nextchat": "nextchat",
+    "chatgpt-next-web": "nextchat",
+    "sillytavern": "sillytavern",
+    "silly-tavern": "sillytavern",
     "opencode": "opencode",
     "roo-code": "roo-code",
     "cherry-studio": "cherry-studio",
@@ -97,6 +126,25 @@ TOOLS = [
                 },
                 "lang": {
                     "type": "string",
+                    "enum": ["en", "zh", "ru", "ja", "vi"],
+                    "default": "en",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "compare_models",
+        "description": "Fetch side-by-side LLM or gateway comparisons (specs, official list rates, real production TTFT/uptime) as clean Markdown.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Models or gateways to compare (e.g. 'opus 5.5 vs gpt 6.2', 'sonnet 5.5 vs deepseek v4', 'openrouter', 'image pricing').",
+                },
+                "lang": {
+                    "type": "string",
                     "enum": ["en", "zh", "ru", "ja"],
                     "default": "en",
                 },
@@ -106,12 +154,12 @@ TOOLS = [
     },
     {
         "name": "get_client_setup",
-        "description": "Fetch setup instructions for connecting an AI coding, browser, or desktop client (cursor, cline, aider, continue, kilo-code, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
+        "description": "Fetch setup instructions for connecting an AI coding, workflow, or desktop client (cursor, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "client": {"type": "string", "description": "Client name (e.g. 'cursor', 'cline', 'aider', 'continue', 'kilo-code', 'chatbox', 'immersive-translate', 'claude-code', 'codex')."},
-                "lang": {"type": "string", "enum": ["en", "zh", "ru"], "default": "en"},
+                "client": {"type": "string", "description": "Client name (e.g. 'cursor', 'cline', 'dify', 'n8n', 'lobechat', 'open-webui', 'sillytavern', 'claude-code')."},
+                "lang": {"type": "string", "enum": ["en", "zh", "ru", "ja", "vi"], "default": "en"},
             },
             "required": ["client"],
         },
@@ -134,15 +182,23 @@ def _lang_prefix(lang):
     return "" if lang == "zh" else f"/{lang}"
 
 
-def match_error_slug(query):
-    tokens = [t for t in query.lower().replace("/", " ").replace("_", " ").split() if t]
+def _match_catalog(query, catalog):
+    tokens = [t for t in query.lower().replace("/", " ").replace("_", " ").replace("-", " ").split() if t]
     best_slug, best_score = None, 0
-    for slug, kw in ERROR_CATALOG:
+    for slug, kw in catalog:
         hay = (slug.replace("-", " ") + " " + kw).lower()
-        score = sum(2 if t in slug else (1 if t in hay else 0) for t in tokens)
+        score = sum(2 if t in slug.replace("-", " ").split() else (1 if t in hay else 0) for t in tokens)
         if score > best_score:
             best_slug, best_score = slug, score
     return best_slug
+
+
+def match_error_slug(query):
+    return _match_catalog(query, ERROR_CATALOG)
+
+
+def match_compare_slug(query):
+    return _match_catalog(query, COMPARE_CATALOG)
 
 
 def call_tool(name, args):
@@ -168,7 +224,23 @@ def call_tool(name, args):
         if not slug:
             return "No matching error guide found. Browse all 31 guides at https://docs.byesu.com/en/errors"
         url = f"https://docs.byesu.com{_lang_prefix(lang)}/errors/{slug}"
-        md = _http_get(url, accept="text/markdown")
+        try:
+            md = _http_get(url, accept="text/markdown")
+        except urllib.error.HTTPError:
+            url = f"https://docs.byesu.com/en/errors/{slug}"
+            md = _http_get(url, accept="text/markdown")
+        return f"Source: {url}\n\n{md}"
+
+    if name == "compare_models":
+        query = (args.get("query") or "").strip()
+        lang = args.get("lang") or "en"
+        slug = match_compare_slug(query) or "claude-opus-5-5-vs-gpt-6-2"
+        url = f"https://docs.byesu.com{_lang_prefix(lang)}/compare/{slug}"
+        try:
+            md = _http_get(url, accept="text/markdown")
+        except urllib.error.HTTPError:
+            url = f"https://docs.byesu.com/en/compare/{slug}"
+            md = _http_get(url, accept="text/markdown")
         return f"Source: {url}\n\n{md}"
 
     if name == "get_client_setup":
@@ -176,12 +248,15 @@ def call_tool(name, args):
         lang = args.get("lang") or "en"
         slug = CLIENT_SLUGS.get(client_key, client_key)
         url = f"https://docs.byesu.com{_lang_prefix(lang)}/clients/{slug}"
-        md = _http_get(url, accept="text/markdown")
+        try:
+            md = _http_get(url, accept="text/markdown")
+        except urllib.error.HTTPError:
+            url = f"https://docs.byesu.com/en/clients/{slug}"
+            md = _http_get(url, accept="text/markdown")
         return f"Source: {url}\n\n{md}"
 
     if name == "get_gateway_overview":
-        llms = _http_get("https://byesu.com/llms.txt", accept="text/plain")
-        return llms
+        return _http_get("https://byesu.com/llms.txt", accept="text/plain")
 
     raise ValueError(f"Unknown tool: {name}")
 
