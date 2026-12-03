@@ -1,5 +1,7 @@
 # byesu-mcp
 
+[![byesu-mcp MCP server](https://glama.ai/mcp/servers/amdmsz/byesu-mcp/badges/score.svg)](https://glama.ai/mcp/servers/amdmsz/byesu-mcp)
+
 A lightweight, zero-dependency, read-only **Model Context Protocol (MCP)** server for [byesu.com](https://byesu.com) and [docs.byesu.com](https://docs.byesu.com).
 
 Uses only Python 3's standard library (`json`, `urllib.request`) — zero external dependencies, no API key required.
@@ -44,6 +46,12 @@ claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp 
   }
 }
 ```
+
+## Glama MCP Directory & Online Inspector
+
+Listed on the [Glama MCP Server Directory (`amdmsz/byesu-mcp`)](https://glama.ai/mcp/servers/amdmsz/byesu-mcp), where you can:
+- Browse all 5 exposed read-only tools and check the server's quality & security score
+- Test `byesu-mcp` online before installing using the [Glama MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## Run Tests
 
