@@ -14,9 +14,9 @@ import sys
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.1"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.2"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.2.1 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.2.2 (+https://byesu.com)"
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -40,7 +40,9 @@ ERROR_CATALOG = [
     ("anthropic-api-timeout", "anthropic claude timeout 504"),
     ("streaming-connection-dropped", "sse stream disconnected dropped connection reset"),
     ("openai-api-401-invalid-api-key", "openai 401 invalid_api_key unauthorized bearer"),
+    ("openai-api-404-model-not-found", "openai 404 model_not_found does not exist gpt-5 o3 retired"),
     ("openai-api-429-rate-limit-vs-quota", "openai 429 rate_limit_exceeded insufficient_quota"),
+    ("openai-400-invalid-json-schema", "openai 400 invalid_json_schema structured outputs additionalProperties required strict"),
     ("openai-unsupported-parameter-max-tokens", "openai unsupported parameter max_tokens max_completion_tokens"),
     ("openai-reasoning-effort-unsupported-value", "openai reasoning_effort reasoning.effort unsupported"),
     ("openai-context-length-exceeded", "openai context_length_exceeded maximum context length"),
@@ -48,6 +50,7 @@ ERROR_CATALOG = [
     ("gemini-api-429-resource-exhausted", "gemini 429 resource_exhausted quota"),
     ("gemini-api-400-invalid-argument", "gemini 400 invalid_argument"),
     ("gemini-api-404-model-not-found", "gemini 404 not_found v1beta models"),
+    ("cursor-custom-base-url-errors", "cursor override openai base url verify 404 401 403 streaming"),
     ("claude-code-custom-base-url-errors", "claude code anthropic_base_url 404 v1/v1/messages auth"),
     ("codex-cli-custom-provider-errors", "codex cli config.toml wire_api provider errors"),
 ]
@@ -102,7 +105,19 @@ CLIENT_SLUGS = {
     "vercel-ai-sdk": "vercel-ai-sdk",
     "ai-sdk": "vercel-ai-sdk",
     "langchain": "langchain",
-    "langgraph": "langchain",
+    "langgraph": "langgraph",
+    "lang-graph": "langgraph",
+    "openhands": "openhands",
+    "open-hands": "openhands",
+    "opendevin": "openhands",
+    "goose": "goose",
+    "block-goose": "goose",
+    "neovim": "neovim",
+    "nvim": "neovim",
+    "avante": "neovim",
+    "avante.nvim": "neovim",
+    "codecompanion": "neovim",
+    "codecompanion.nvim": "neovim",
     "openai-agents-sdk": "openai-agents-sdk",
     "openai-agents": "openai-agents-sdk",
     "crewai": "crewai",
@@ -136,7 +151,7 @@ TOOLS = [
     },
     {
         "name": "lookup_api_error",
-        "description": "Look up a code-level API troubleshooting guide (31 guides for Claude, OpenAI, Gemini, Claude Code, Codex) and return clean Markdown.",
+        "description": "Look up a code-level API troubleshooting guide (34 guides for Claude, OpenAI, Gemini, Cursor, Claude Code, Codex) and return clean Markdown.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -174,7 +189,7 @@ TOOLS = [
     },
     {
         "name": "get_client_setup",
-        "description": "Fetch setup instructions for connecting an AI coding, workflow, SDK, or desktop client (cursor, windsurf, zed, trae, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, vercel-ai-sdk, langchain, openai-agents-sdk, crewai, autogen, llamaindex, pydantic-ai, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
+        "description": "Fetch setup instructions for connecting an AI coding, workflow, SDK, or desktop client (cursor, windsurf, zed, trae, cline, roo-code, openhands, goose, neovim, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, vercel-ai-sdk, langgraph, langchain, openai-agents-sdk, crewai, autogen, llamaindex, pydantic-ai, chatbox, immersive-translate, claude-code, codex, opencode, cherry-studio, cc-switch, litellm) to byesu.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -242,7 +257,7 @@ def call_tool(name, args):
         lang = args.get("lang") or "en"
         slug = match_error_slug(query)
         if not slug:
-            return "No matching error guide found. Browse all 31 guides at https://docs.byesu.com/en/errors"
+            return "No matching error guide found. Browse all 34 guides at https://docs.byesu.com/en/errors"
         url = f"https://docs.byesu.com{_lang_prefix(lang)}/errors/{slug}"
         try:
             md = _http_get(url, accept="text/markdown")

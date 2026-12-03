@@ -7,7 +7,7 @@ class TestByesuMcp(unittest.TestCase):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.1")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.2")
 
     def test_tools_list(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -29,6 +29,18 @@ class TestByesuMcp(unittest.TestCase):
         self.assertEqual(
             byesu_mcp.match_error_slug("anthropic 529 overloaded"),
             "anthropic-api-error-529-overloaded",
+        )
+        self.assertEqual(
+            byesu_mcp.match_error_slug("openai 400 invalid_json_schema additionalProperties"),
+            "openai-400-invalid-json-schema",
+        )
+        self.assertEqual(
+            byesu_mcp.match_error_slug("openai 404 model_not_found gpt-5"),
+            "openai-api-404-model-not-found",
+        )
+        self.assertEqual(
+            byesu_mcp.match_error_slug("cursor override openai base url verify"),
+            "cursor-custom-base-url-errors",
         )
 
     def test_compare_matching(self):
@@ -69,6 +81,10 @@ class TestByesuMcp(unittest.TestCase):
             ("trae", "trae"),
             ("crewai", "crewai"),
             ("ag2", "autogen"),
+            ("openhands", "openhands"),
+            ("goose", "goose"),
+            ("langgraph", "langgraph"),
+            ("avante.nvim", "neovim"),
         ]:
             self.assertEqual(byesu_mcp.CLIENT_SLUGS[key], expected)
 

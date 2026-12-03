@@ -1,8 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "io.github.amdmsz/byesu-mcp",
-  "description": "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 31 API error guides, model comparisons, and 40+ AI client & SDK setups.",
-  "version": "0.2.1",
+  "description": "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 34 API error guides, model comparisons, and 46 AI client & SDK setups.",
+  "version": "0.2.2",
   "repository": {
     "url": "https://github.com/amdmsz/byesu-mcp",
     "source": "github"
