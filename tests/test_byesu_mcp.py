@@ -7,7 +7,7 @@ class TestByesuMcp(unittest.TestCase):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.1")
 
     def test_tools_list(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -64,6 +64,11 @@ class TestByesuMcp(unittest.TestCase):
             ("openwebui", "open-webui"),
             ("chatgpt-next-web", "nextchat"),
             ("silly-tavern", "sillytavern"),
+            ("windsurf", "windsurf"),
+            ("zed", "zed"),
+            ("trae", "trae"),
+            ("crewai", "crewai"),
+            ("ag2", "autogen"),
         ]:
             self.assertEqual(byesu_mcp.CLIENT_SLUGS[key], expected)
 

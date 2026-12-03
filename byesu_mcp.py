@@ -14,9 +14,9 @@ import sys
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.0"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.1"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.2.0 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.2.1 (+https://byesu.com)"
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -77,6 +77,10 @@ CLIENT_SLUGS = {
     "codex": "codex-cli",
     "codex-cli": "codex-cli",
     "cursor": "cursor",
+    "windsurf": "windsurf",
+    "codeium": "windsurf",
+    "zed": "zed",
+    "trae": "trae",
     "cline": "cline",
     "aider": "aider",
     "continue": "continue",
@@ -101,6 +105,10 @@ CLIENT_SLUGS = {
     "langgraph": "langchain",
     "openai-agents-sdk": "openai-agents-sdk",
     "openai-agents": "openai-agents-sdk",
+    "crewai": "crewai",
+    "crew-ai": "crewai",
+    "autogen": "autogen",
+    "ag2": "autogen",
     "llamaindex": "llamaindex",
     "llama-index": "llamaindex",
     "pydantic-ai": "pydantic-ai",
@@ -166,7 +174,7 @@ TOOLS = [
     },
     {
         "name": "get_client_setup",
-        "description": "Fetch setup instructions for connecting an AI coding, workflow, SDK, or desktop client (cursor, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, vercel-ai-sdk, langchain, openai-agents-sdk, llamaindex, pydantic-ai, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
+        "description": "Fetch setup instructions for connecting an AI coding, workflow, SDK, or desktop client (cursor, windsurf, zed, trae, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, vercel-ai-sdk, langchain, openai-agents-sdk, crewai, autogen, llamaindex, pydantic-ai, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
         "inputSchema": {
             "type": "object",
             "properties": {
