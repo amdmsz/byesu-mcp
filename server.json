@@ -1,17 +1,22 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.amdmsz/byesu-mcp",
-  "description": "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 34 API error guides, model comparisons, and 46 AI client & SDK setups.",
+  "title": "Byesu LLM Benchmarks & API Troubleshooting",
+  "description": "Weekly LLM API TTFT/uptime benchmarks, 34 error fixes, model comparisons, and 46 client setups.",
   "version": "0.2.2",
+  "websiteUrl": "https://docs.byesu.com/en/",
   "repository": {
     "url": "https://github.com/amdmsz/byesu-mcp",
-    "source": "github"
+    "source": "github",
+    "id": "1481130626"
   },
-  "homepage": "https://byesu.com",
-  "documentationUrl": "https://docs.byesu.com/en/",
-  "transport": {
-    "type": "stdio",
-    "command": "uvx",
-    "args": ["--from", "git+https://github.com/amdmsz/byesu-mcp", "byesu-mcp"]
-  }
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/amdmsz/byesu-mcp:0.2.2",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
 }
