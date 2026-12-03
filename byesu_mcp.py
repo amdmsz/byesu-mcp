@@ -54,8 +54,10 @@ ERROR_CATALOG = [
 
 COMPARE_CATALOG = [
     ("claude-opus-5-5-vs-gpt-6-2", "claude opus 5.5 vs gpt 6.2 sol astra coding flagship"),
+    ("gpt-6-2-vs-deepseek-v4", "gpt 6.2 sol astra vs deepseek v4 pro flash"),
     ("claude-sonnet-5-5-vs-deepseek-v4", "claude sonnet 5.5 vs deepseek v4 pro flash"),
     ("claude-opus-5-5-vs-gemini-4-argon", "claude opus 5.5 vs gemini 4 argon 1m multimodal"),
+    ("cursor-vs-claude-code-vs-cline", "cursor vs claude code vs cline byok coding agent api"),
     ("claude-opus-5-5-vs-gpt-6-1-sol", "claude opus 5.5 vs gpt 6.1 sol"),
     ("claude-opus-5-5-vs-sonnet-5-5", "claude opus 5.5 vs sonnet 5.5"),
     ("gpt-6-1-sol-vs-gpt-6-astra", "gpt 6.1 sol vs gpt 6 astra"),
@@ -136,7 +138,7 @@ TOOLS = [
                 },
                 "lang": {
                     "type": "string",
-                    "enum": ["en", "zh", "ru", "ja", "vi"],
+                    "enum": ["en", "zh", "ru", "ja", "fr", "vi"],
                     "default": "en",
                 },
             },
@@ -145,17 +147,17 @@ TOOLS = [
     },
     {
         "name": "compare_models",
-        "description": "Fetch side-by-side LLM or gateway comparisons (specs, official list rates, real production TTFT/uptime) as clean Markdown.",
+        "description": "Fetch side-by-side LLM, coding client, or gateway comparisons (specs, official list rates, real production TTFT/uptime) as clean Markdown.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Models or gateways to compare (e.g. 'opus 5.5 vs gpt 6.2', 'sonnet 5.5 vs deepseek v4', 'openrouter', 'image pricing').",
+                    "description": "Models, clients, or gateways to compare (e.g. 'opus 5.5 vs gpt 6.2', 'gpt 6.2 vs deepseek v4', 'cursor vs claude code vs cline', 'openrouter', 'image pricing').",
                 },
                 "lang": {
                     "type": "string",
-                    "enum": ["en", "zh", "ru", "ja"],
+                    "enum": ["en", "zh", "ru", "ja", "fr", "vi"],
                     "default": "en",
                 },
             },
@@ -164,12 +166,12 @@ TOOLS = [
     },
     {
         "name": "get_client_setup",
-        "description": "Fetch setup instructions for connecting an AI coding, workflow, or desktop client (cursor, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
+        "description": "Fetch setup instructions for connecting an AI coding, workflow, SDK, or desktop client (cursor, cline, aider, continue, kilo-code, dify, n8n, lobechat, open-webui, nextchat, sillytavern, vercel-ai-sdk, langchain, openai-agents-sdk, llamaindex, pydantic-ai, chatbox, immersive-translate, claude-code, codex, opencode, roo-code, cherry-studio, cc-switch, litellm) to byesu.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "client": {"type": "string", "description": "Client name (e.g. 'cursor', 'cline', 'dify', 'n8n', 'lobechat', 'open-webui', 'sillytavern', 'claude-code')."},
-                "lang": {"type": "string", "enum": ["en", "zh", "ru", "ja", "vi"], "default": "en"},
+                "client": {"type": "string", "description": "Client or SDK name (e.g. 'cursor', 'cline', 'dify', 'n8n', 'lobechat', 'vercel-ai-sdk', 'langchain', 'claude-code')."},
+                "lang": {"type": "string", "enum": ["en", "zh", "ru", "ja", "fr", "vi"], "default": "en"},
             },
             "required": ["client"],
         },

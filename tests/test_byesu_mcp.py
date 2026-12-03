@@ -44,6 +44,14 @@ class TestByesuMcp(unittest.TestCase):
             byesu_mcp.match_compare_slug("image pricing 4k"),
             "image-video-api-pricing",
         )
+        self.assertEqual(
+            byesu_mcp.match_compare_slug("gpt 6.2 vs deepseek v4"),
+            "gpt-6-2-vs-deepseek-v4",
+        )
+        self.assertEqual(
+            byesu_mcp.match_compare_slug("cursor vs claude code vs cline"),
+            "cursor-vs-claude-code-vs-cline",
+        )
 
     def test_client_slugs(self):
         for key, expected in [

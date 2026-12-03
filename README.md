@@ -9,9 +9,9 @@ Uses only Python 3's standard library (`json`, `urllib.request`) — zero extern
 | Tool | Description | Source |
 |---|---|---|
 | `get_llm_benchmarks` | Live weekly production TTFT p50/p95, uptime, and output tok/s (CC BY 4.0) | `https://byesu.com/benchmarks/latest.json` |
-| `lookup_api_error` | Searches 31 code-level troubleshooting guides (Claude, OpenAI, Gemini, Claude Code, Codex) via `Accept: text/markdown` | `https://docs.byesu.com/{lang}/errors/...` |
-| `compare_models` | Side-by-side flagship & gateway comparisons (`opus 5.5 vs gpt 6.2`, `sonnet 5.5 vs deepseek v4`, `openrouter`, `image pricing`) | `https://docs.byesu.com/{lang}/compare/...` |
-| `get_client_setup` | Setup guides for Cursor, Cline, Aider, Continue, Kilo Code, Dify, n8n, LobeChat, Open WebUI, NextChat, SillyTavern, Chatbox, Immersive Translate, Claude Code, Codex CLI | `https://docs.byesu.com/{lang}/clients/...` |
+| `lookup_api_error` | Searches 31 code-level troubleshooting guides (Claude, OpenAI, Gemini, Claude Code, Codex) via `Accept: text/markdown` | `https://docs.byesu.com/en/errors` |
+| `compare_models` | Side-by-side flagship, client & gateway comparisons (`opus 5.5 vs gpt 6.2`, `gpt 6.2 vs deepseek v4`, `cursor vs claude code vs cline`, `openrouter`, `image pricing`) | `https://docs.byesu.com/en/compare/claude-opus-5-5-vs-gpt-6-2` |
+| `get_client_setup` | Setup guides for 35+ coding, workflow & SDK integrations (Cursor, Cline, Aider, Dify, n8n, LobeChat, Open WebUI, Vercel AI SDK, LangChain, LlamaIndex, PydanticAI, Claude Code, Codex CLI) | `https://docs.byesu.com/en/clients` |
 | `get_gateway_overview` | Gateway endpoints (`/v1` & `/v1/messages`), model list, and token groups | `https://byesu.com/llms.txt` |
 
 ## One-Line Zero-Clone Setup (`uvx`)
