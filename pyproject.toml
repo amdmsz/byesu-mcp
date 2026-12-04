@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byesu-mcp"
-version = "0.2.2"
-description = "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), 34 API error guides, model comparisons, and 46 AI client & SDK setups."
+version = "0.2.3"
+description = "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), model deprecation scanner, 34 API error guides, model comparisons, and 46 AI client & SDK setups."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"

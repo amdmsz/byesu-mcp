@@ -2,21 +2,23 @@
 """byesu-mcp: Lightweight, zero-dependency read-only MCP server for byesu.com & docs.byesu.com.
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only.
-Exposes five read-only developer tools:
+Exposes six read-only developer tools:
   - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
+  - audit_model_deprecations: scans code/.env/YAML or model IDs for 2026-2027 shutdowns & silent reroutes
   - lookup_api_error: fetches code-level troubleshooting guides via Accept: text/markdown
   - compare_models: fetches side-by-side LLM & gateway comparison guides via Accept: text/markdown
   - get_client_setup: fetches client integration guides (Claude Code, Cursor, Cline, Dify, n8n, etc.)
   - get_gateway_overview: fetches byesu.com/llms.txt
 """
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.2"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.3"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.2.2 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.2.3 (+https://byesu.com)"
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -150,6 +152,19 @@ TOOLS = [
         },
     },
     {
+        "name": "audit_model_deprecations",
+        "description": "Scan code snippets, .env files, LiteLLM YAML configs, or model IDs against verified 2026-2027 OpenAI/Anthropic/Google hard 404 shutdowns and silent backend reroutes (CC BY 4.0).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "snippet": {
+                    "type": "string",
+                    "description": "Optional code/config/.env text or model ID (e.g. 'gpt-5-2025-08-07', 'gemini-2.5-pro', 'o3'). Omit to return the full deprecation feed.",
+                }
+            },
+        },
+    },
+    {
         "name": "lookup_api_error",
         "description": "Look up a code-level API troubleshooting guide (34 guides for Claude, OpenAI, Gemini, Cursor, Claude Code, Codex) and return clean Markdown.",
         "inputSchema": {
@@ -236,6 +251,45 @@ def match_compare_slug(query):
     return _match_catalog(query, COMPARE_CATALOG)
 
 
+def scan_deprecations(snippet, feed):
+    entries = feed.get("entries") or []
+    text = (snippet or "").strip()
+    if not text:
+        return {
+            "verified_at": feed.get("verified_at"),
+            "license": feed.get("license", "CC BY 4.0"),
+            "source": feed.get("source", "https://docs.byesu.com/en/tools/deprecation-checker"),
+            "entries": entries,
+        }
+    matches = []
+    for entry in entries:
+        hit_ids = []
+        for legacy_id in entry.get("legacy_ids") or []:
+            pattern = r"(?<![a-zA-Z0-9_.-])" + re.escape(legacy_id) + r"(?![a-zA-Z0-9_.-])"
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                hit_ids.append(legacy_id)
+        if hit_ids:
+            matches.append(
+                {
+                    "matched_ids": hit_ids,
+                    "vendor": entry.get("vendor"),
+                    "action": entry.get("action"),
+                    "effective_date": entry.get("effective_date"),
+                    "official_replacement": entry.get("official_replacement"),
+                    "byesu_model": entry.get("byesu_model"),
+                    "breaking_changes": entry.get("breaking_changes") or [],
+                    "official_source": entry.get("official_source"),
+                }
+            )
+    return {
+        "verified_at": feed.get("verified_at"),
+        "license": feed.get("license", "CC BY 4.0"),
+        "source": feed.get("source", "https://docs.byesu.com/en/tools/deprecation-checker"),
+        "matched_count": len(matches),
+        "matches": matches,
+    }
+
+
 def call_tool(name, args):
     if name == "get_llm_benchmarks":
         raw = _http_get("https://byesu.com/benchmarks/latest.json", accept="application/json")
@@ -251,6 +305,12 @@ def call_tool(name, args):
                     indent=2,
                 )
         return raw
+
+    if name == "audit_model_deprecations":
+        raw = _http_get("https://docs.byesu.com/data/deprecations-2026.json", accept="application/json")
+        feed = json.loads(raw)
+        snippet = args.get("snippet") or ""
+        return json.dumps(scan_deprecations(snippet, feed), ensure_ascii=False, indent=2)
 
     if name == "lookup_api_error":
         query = (args.get("query") or "").strip()
