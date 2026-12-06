@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.amdmsz/byesu-mcp",
   "title": "Byesu LLM Benchmarks & API Troubleshooting",
-  "description": "LLM API TTFT/uptime benchmarks, model deprecation scanner, 34 error fixes & 46 client setups.",
-  "version": "0.2.3",
+  "description": "LLM API TTFT benchmarks, deprecation & JSON schema scanners, 5-probe verifier & 34 error guides.",
+  "version": "0.2.4",
   "websiteUrl": "https://docs.byesu.com/en/",
   "repository": {
     "url": "https://github.com/amdmsz/byesu-mcp",
@@ -13,7 +13,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/amdmsz/byesu-mcp:0.2.3",
+      "identifier": "ghcr.io/amdmsz/byesu-mcp:0.2.4",
       "transport": {
         "type": "stdio"
       }

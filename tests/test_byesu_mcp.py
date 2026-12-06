@@ -9,7 +9,7 @@ class TestByesuMcp(unittest.TestCase):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.3")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.4")
 
     def test_tools_list(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -19,6 +19,8 @@ class TestByesuMcp(unittest.TestCase):
             [
                 "get_llm_benchmarks",
                 "audit_model_deprecations",
+                "validate_strict_json_schema",
+                "generate_verification_suite",
                 "lookup_api_error",
                 "compare_models",
                 "get_client_setup",
@@ -65,8 +67,44 @@ class TestByesuMcp(unittest.TestCase):
         server_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "server.json")
         with open(server_path, "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.2.3")
+        self.assertEqual(srv["version"], "0.2.4")
         self.assertLessEqual(len(srv["description"]), 100)
+
+    def test_validate_strict_json_schema(self):
+        broken = {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 3},
+                "note": {"type": "string"},
+                "choice": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+            },
+            "required": ["title"],
+        }
+        res = json.loads(byesu_mcp.call_tool("validate_strict_json_schema", {"schema": json.dumps(broken)}))
+        self.assertFalse(res["valid"])
+        self.assertGreaterEqual(res["issue_count"], 3)
+        fixed = res["fixed_schema"]
+        self.assertIs(fixed["additionalProperties"], False)
+        self.assertEqual(fixed["required"], ["title", "note", "choice"])
+        self.assertEqual(fixed["properties"]["note"]["type"], ["string", "null"])
+        self.assertIn("anyOf", fixed["properties"]["choice"])
+        recheck = byesu_mcp.lint_and_fix_strict_schema(fixed)
+        self.assertTrue(recheck["valid"])
+
+    def test_generate_verification_suite(self):
+        py_script = byesu_mcp.call_tool(
+            "generate_verification_suite",
+            {"base_url": "https://byesu.com/v1/", "model": "claude-opus-5-5", "runner": "python"},
+        )
+        self.assertIn('ROOT = "https://byesu.com"', py_script)
+        self.assertIn("/v1/messages", py_script)
+        self.assertIn("signature", py_script)
+        curl_script = byesu_mcp.call_tool(
+            "generate_verification_suite",
+            {"base_url": "https://byesu.com", "model": "gpt-6.2-sol", "runner": "curl"},
+        )
+        self.assertIn("curl -sS", curl_script)
+        self.assertIn("gpt-6.2-sol", curl_script)
 
     def test_error_matching(self):
         self.assertEqual(
