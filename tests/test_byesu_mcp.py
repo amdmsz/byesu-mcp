@@ -1,6 +1,9 @@
 import json
 import os
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import byesu_mcp
 
 
@@ -9,7 +12,7 @@ class TestByesuMcp(unittest.TestCase):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.4")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.2.5")
 
     def test_tools_list(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -25,6 +28,7 @@ class TestByesuMcp(unittest.TestCase):
                 "compare_models",
                 "get_client_setup",
                 "get_gateway_overview",
+                "analyze_cache_trace",
             ],
         )
 
@@ -67,7 +71,7 @@ class TestByesuMcp(unittest.TestCase):
         server_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "server.json")
         with open(server_path, "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.2.4")
+        self.assertEqual(srv["version"], "0.2.5")
         self.assertLessEqual(len(srv["description"]), 100)
 
     def test_validate_strict_json_schema(self):
@@ -176,6 +180,82 @@ class TestByesuMcp(unittest.TestCase):
             ("avante.nvim", "neovim"),
         ]:
             self.assertEqual(byesu_mcp.CLIENT_SLUGS[key], expected)
+
+    def test_analyze_cache_trace_ttl_thrashing(self):
+        jsonl_trace = "\n".join(
+            [
+                '{"turn":1,"timestamp":"2026-12-08T09:00:00Z","usage":{"input_tokens":55,"cache_creation_input_tokens":48000,"cache_read_input_tokens":0}}',
+                '{"turn":2,"timestamp":"2026-12-08T09:06:45Z","usage":{"input_tokens":62,"cache_creation_input_tokens":48000,"cache_read_input_tokens":0}}',
+                '{"turn":3,"timestamp":"2026-12-08T09:14:20Z","usage":{"input_tokens":48,"cache_creation_input_tokens":48000,"cache_read_input_tokens":0}}',
+                '{"turn":4,"timestamp":"2026-12-08T09:21:10Z","usage":{"input_tokens":70,"cache_creation_input_tokens":48000,"cache_read_input_tokens":0}}',
+            ]
+        )
+        res = json.loads(byesu_mcp.call_tool("analyze_cache_trace", {"trace_text": jsonl_trace}))
+        self.assertEqual(res["turns"], 4)
+        self.assertEqual(res["cache_write_tokens"], 192000)
+        self.assertEqual(res["cache_read_tokens"], 0)
+        self.assertEqual(res["hit_ratio"], 0.0)
+        self.assertGreater(res["effective_input_multiplier"], 1.24)
+        self.assertLess(res["projected_healthy_multiplier"], 0.45)
+        codes = [i["code"] for i in res["detected_issues"]]
+        self.assertIn("ttl_thrashing", codes)
+        self.assertGreaterEqual(len(res["recommended_fixes"]), 1)
+
+    def test_analyze_cache_trace_zero_cache_prefix_mutation(self):
+        arr_trace = json.dumps(
+            [
+                {
+                    "timestamp": "2026-12-08T10:00:00Z",
+                    "usage": {"prompt_tokens": 35000, "prompt_tokens_details": {"cached_tokens": 0}},
+                },
+                {
+                    "timestamp": "2026-12-08T10:00:24Z",
+                    "usage": {"prompt_tokens": 35500, "prompt_tokens_details": {"cached_tokens": 0}},
+                },
+                {
+                    "timestamp": "2026-12-08T10:00:50Z",
+                    "usage": {"prompt_tokens": 36000, "prompt_tokens_details": {"cached_tokens": 0}},
+                },
+            ]
+        )
+        res = json.loads(byesu_mcp.call_tool("analyze_cache_trace", {"trace_text": arr_trace}))
+        self.assertEqual(res["turns"], 3)
+        self.assertEqual(res["total_input_tokens"], 106500)
+        self.assertEqual(res["cache_read_tokens"], 0)
+        self.assertEqual(res["effective_input_multiplier"], 1.0)
+        self.assertLess(res["projected_healthy_multiplier"], 0.55)
+        codes = [i["code"] for i in res["detected_issues"]]
+        self.assertIn("zero_hits_large_context", codes)
+
+    def test_analyze_cache_trace_healthy_session_and_console_text(self):
+        healthy_lines = [
+            '{"timestamp":"2026-12-08T11:00:00Z","usage":{"input_tokens":300,"cache_creation_input_tokens":42000,"cache_read_input_tokens":0}}',
+        ]
+        for idx in range(1, 11):
+            healthy_lines.append(
+                json.dumps(
+                    {
+                        "timestamp": f"2026-12-08T11:0{idx // 2}:{(idx % 2) * 25:02d}Z",
+                        "usage": {
+                            "input_tokens": 280,
+                            "cache_creation_input_tokens": 2000,
+                            "cache_read_input_tokens": 42000 + (idx - 1) * 2000,
+                        },
+                    }
+                )
+            )
+        res = json.loads(byesu_mcp.call_tool("analyze_cache_trace", {"trace_text": "\n".join(healthy_lines)}))
+        self.assertEqual(res["turns"], 11)
+        self.assertGreater(res["hit_ratio"], 0.85)
+        self.assertLess(res["effective_input_multiplier"], 0.25)
+        self.assertEqual(res["detected_issues"], [])
+
+        # Verify console text & sub-threshold detection
+        console_txt = "turn=1 input_tokens=620 cache_creation_input_tokens=0 cache_read_input_tokens=0"
+        sub = byesu_mcp.analyze_cache_trace(console_txt)
+        self.assertEqual(sub["turns"], 1)
+        self.assertEqual(sub["total_input_tokens"], 620)
+        self.assertIn("sub_threshold_prefix", [i["code"] for i in sub["detected_issues"]])
 
 
 if __name__ == "__main__":

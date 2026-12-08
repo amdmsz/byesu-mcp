@@ -2,10 +2,11 @@
 """byesu-mcp: Lightweight, zero-dependency read-only MCP server for byesu.com & docs.byesu.com.
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only.
-Exposes eight read-only developer tools:
+Exposes nine read-only developer tools:
   - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
   - audit_model_deprecations: scans code/.env/YAML or model IDs for 2026-2027 shutdowns & silent reroutes
   - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
+  - analyze_cache_trace: diagnoses 5m TTL thrashing, stripped cache_control, prefix mutations & 0.1x cache savings
   - generate_verification_suite: generates a 5-probe Python/curl LLM API gateway authenticity & protocol verifier
   - lookup_api_error: fetches code-level troubleshooting guides via Accept: text/markdown
   - compare_models: fetches side-by-side LLM & gateway comparison guides via Accept: text/markdown
@@ -13,15 +14,16 @@ Exposes eight read-only developer tools:
   - get_gateway_overview: fetches byesu.com/llms.txt
 """
 import copy
+from datetime import datetime
 import json
 import re
 import sys
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.4"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.5"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.2.4 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.2.5 (+https://byesu.com)"
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -259,6 +261,20 @@ TOOLS = [
         "name": "get_gateway_overview",
         "description": "Fetch byesu AI API gateway overview, endpoints, groups, and machine-readable agent discovery metadata.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "analyze_cache_trace",
+        "description": "Analyze Anthropic /v1/messages, OpenAI /v1/chat/completions or /v1/responses, DeepSeek, or Claude Code usage logs (JSON, JSONL, or console text) to detect 5m TTL thrashing, stripped cache_control, prefix mutations, and 0.1x prompt cache savings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trace_text": {
+                    "type": "string",
+                    "description": "Usage trace as JSON array, JSONL lines, single usage JSON object, or console/log text containing token counters.",
+                }
+            },
+            "required": ["trace_text"],
+        },
     },
 ]
 
@@ -521,6 +537,419 @@ def scan_deprecations(snippet, feed):
     }
 
 
+def _to_token_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)) and val >= 0:
+        return int(round(val))
+    if isinstance(val, str):
+        cleaned = val.strip().replace(",", "")
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmM])?$", cleaned)
+        if not m:
+            return None
+        base = float(m.group(1))
+        unit = (m.group(2) or "").lower()
+        factor = 1_000_000 if unit == "m" else (1_000 if unit == "k" else 1)
+        return int(round(base * factor))
+    return None
+
+
+def _parse_ts_seconds(obj):
+    if not isinstance(obj, dict):
+        return None
+    raw = None
+    for k in ("timestamp", "created_at", "created", "time", "ts"):
+        if obj.get(k) is not None:
+            raw = obj.get(k)
+            break
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw) / 1000.0 if raw > 1e12 else float(raw)
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        try:
+            num = float(s)
+            if num > 1e8:
+                return num / 1000.0 if num > 1e12 else num
+        except ValueError:
+            pass
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        try:
+            return datetime.fromisoformat(iso).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_cache_turn(item):
+    if not isinstance(item, dict):
+        return None
+    usage = item.get("usage")
+    if not isinstance(usage, dict):
+        if isinstance(item.get("message"), dict) and isinstance(item["message"].get("usage"), dict):
+            usage = item["message"]["usage"]
+        elif isinstance(item.get("response"), dict) and isinstance(item["response"].get("usage"), dict):
+            usage = item["response"]["usage"]
+        else:
+            usage = item
+
+    prompt_tokens = _to_token_int(usage.get("prompt_tokens"))
+    input_tokens = _to_token_int(usage.get("input_tokens"))
+    write_raw = _to_token_int(usage.get("cache_creation_input_tokens"))
+    if write_raw is None:
+        write_raw = _to_token_int(usage.get("cache_write_tokens")) or 0
+
+    cc_sub = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+    write_1h = _to_token_int(cc_sub.get("ephemeral_1h_input_tokens")) or 0
+    write_5m_sub = _to_token_int(cc_sub.get("ephemeral_5m_input_tokens"))
+    write_5m = write_5m_sub if write_5m_sub is not None else max(0, write_raw - write_1h)
+    if (item.get("ttl") == "1h" or usage.get("ttl") == "1h") and write_1h == 0 and write_5m > 0:
+        write_1h, write_5m = write_5m, 0
+
+    anthropic_read = _to_token_int(usage.get("cache_read_input_tokens"))
+    if anthropic_read is None:
+        anthropic_read = _to_token_int(usage.get("cache_read_tokens"))
+
+    pt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    in_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+    openai_cached = _to_token_int(usage.get("cached_tokens"))
+    if openai_cached is None:
+        openai_cached = _to_token_int(pt_details.get("cached_tokens"))
+    if openai_cached is None:
+        openai_cached = _to_token_int(in_details.get("cached_tokens"))
+
+    ds_hit = _to_token_int(usage.get("prompt_cache_hit_tokens"))
+    ds_miss = _to_token_int(usage.get("prompt_cache_miss_tokens"))
+
+    has_any = any(
+        v is not None
+        for v in (
+            prompt_tokens,
+            input_tokens,
+            usage.get("cache_creation_input_tokens"),
+            usage.get("cache_read_input_tokens"),
+            openai_cached,
+            ds_hit,
+            ds_miss,
+        )
+    )
+    if not has_any:
+        return None
+
+    cache_read = max(anthropic_read or 0, openai_cached or 0, ds_hit or 0)
+    total_write = write_5m + write_1h
+
+    if ds_miss is not None and prompt_tokens is None and input_tokens is None:
+        uncached = ds_miss
+    elif prompt_tokens is not None:
+        if anthropic_read is not None and input_tokens is not None and (input_tokens + total_write + cache_read > prompt_tokens):
+            uncached = input_tokens
+        else:
+            uncached = max(0, prompt_tokens - cache_read - total_write)
+    elif input_tokens is not None:
+        is_responses_openai = (
+            anthropic_read is None
+            and usage.get("cache_creation_input_tokens") is None
+            and (bool(in_details) or usage.get("cached_tokens") is not None)
+            and input_tokens >= cache_read
+        )
+        uncached = max(0, input_tokens - cache_read - total_write) if is_responses_openai else input_tokens
+    else:
+        uncached = 0
+
+    idle_sec = _to_token_int(item.get("idle_seconds") if item.get("idle_seconds") is not None else item.get("gap_seconds"))
+    if idle_sec is None:
+        idle_sec = _to_token_int(usage.get("idle_seconds"))
+
+    ts_sec = _parse_ts_seconds(item)
+    if ts_sec is None:
+        ts_sec = _parse_ts_seconds(usage)
+
+    return {
+        "ts_sec": ts_sec,
+        "idle_sec": idle_sec,
+        "uncached": uncached,
+        "write_5m": write_5m,
+        "write_1h": write_1h,
+        "read": cache_read,
+    }
+
+
+def _parse_free_text_cache_turns(text):
+    patterns = {
+        "input_tokens": re.compile(r"\binput_tokens\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "prompt_tokens": re.compile(r"\bprompt_tokens\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "write": re.compile(r"\b(?:cache_creation_input_tokens|cache_write(?:_tokens)?|write)\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "read": re.compile(r"\b(?:cache_read_input_tokens|cache_read(?:_tokens)?|read)\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "cached": re.compile(r"\bcached_tokens\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "uncached": re.compile(r"\buncached\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", re.I),
+        "idle": re.compile(r"\b(?:idle_seconds|gap_seconds|idle)\s*[:=]\s*([\d,]+)", re.I),
+    }
+    turns = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        hits = {k: p.search(line) for k, p in patterns.items()}
+        token_hits = [hits[k] for k in ("input_tokens", "prompt_tokens", "write", "read", "cached", "uncached") if hits[k]]
+        if len(token_hits) >= 2 or hits["prompt_tokens"] or hits["input_tokens"]:
+            if len(token_hits) == 1 and "tokens" not in line.lower() and "cached" not in line.lower():
+                continue
+            syn = {}
+            if hits["input_tokens"]:
+                syn["input_tokens"] = _to_token_int(hits["input_tokens"].group(1))
+            if hits["prompt_tokens"]:
+                syn["prompt_tokens"] = _to_token_int(hits["prompt_tokens"].group(1))
+            if hits["write"]:
+                syn["cache_creation_input_tokens"] = _to_token_int(hits["write"].group(1))
+            if hits["read"]:
+                syn["cache_read_input_tokens"] = _to_token_int(hits["read"].group(1))
+            if hits["cached"]:
+                syn["cached_tokens"] = _to_token_int(hits["cached"].group(1))
+            if hits["uncached"] and "input_tokens" not in syn:
+                syn["input_tokens"] = _to_token_int(hits["uncached"].group(1))
+            if hits["idle"]:
+                syn["idle_seconds"] = _to_token_int(hits["idle"].group(1))
+            iso_m = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})", line)
+            if iso_m:
+                syn["timestamp"] = iso_m.group(0)
+            extracted = _extract_cache_turn(syn)
+            if extracted and (extracted["uncached"] + extracted["write_5m"] + extracted["write_1h"] + extracted["read"] > 0):
+                turns.append(extracted)
+    if turns:
+        return turns
+
+    agg = {}
+    m_in = re.search(r"(?:input[_\s-]tokens|uncached[_\s-]input)\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", text, re.I)
+    m_pr = re.search(r"prompt[_\s-]tokens\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", text, re.I)
+    m_wr = re.search(r"(?:cache_creation_input_tokens|cache[_\s-]write(?:[_\s-]tokens)?)\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", text, re.I)
+    m_rd = re.search(r"(?:cache_read_input_tokens|cache[_\s-]read(?:[_\s-]tokens)?)\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", text, re.I)
+    m_cd = re.search(r"cached[_\s-]tokens\s*[:=]\s*([\d,]+(?:\.\d+)?[kKmM]?)", text, re.I)
+    if m_in:
+        agg["input_tokens"] = _to_token_int(m_in.group(1))
+    if m_pr:
+        agg["prompt_tokens"] = _to_token_int(m_pr.group(1))
+    if m_wr:
+        agg["cache_creation_input_tokens"] = _to_token_int(m_wr.group(1))
+    if m_rd:
+        agg["cache_read_input_tokens"] = _to_token_int(m_rd.group(1))
+    if m_cd:
+        agg["cached_tokens"] = _to_token_int(m_cd.group(1))
+    single = _extract_cache_turn(agg)
+    if single and (single["uncached"] + single["write_5m"] + single["write_1h"] + single["read"] > 0):
+        return [single]
+    return []
+
+
+def analyze_cache_trace(trace_text: str):
+    trimmed = (trace_text or "").strip()
+    candidates = []
+    if trimmed:
+        try:
+            doc = json.loads(trimmed)
+            if isinstance(doc, list):
+                for el in doc:
+                    c = _extract_cache_turn(el)
+                    if c:
+                        candidates.append(c)
+            elif isinstance(doc, dict):
+                seq = None
+                for k in ("turns", "requests", "events", "data", "items"):
+                    if isinstance(doc.get(k), list):
+                        seq = doc[k]
+                        break
+                if seq is not None:
+                    for el in seq:
+                        c = _extract_cache_turn(el)
+                        if c:
+                            candidates.append(c)
+                else:
+                    c = _extract_cache_turn(doc)
+                    if c:
+                        candidates.append(c)
+        except json.JSONDecodeError:
+            for raw_line in trimmed.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith("//"):
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                c = _extract_cache_turn(obj)
+                if c:
+                    candidates.append(c)
+
+        if not candidates:
+            candidates = _parse_free_text_cache_turns(trimmed)
+
+    parsed_turns = []
+    prev_ts = None
+    for c in candidates:
+        tot = c["uncached"] + c["write_5m"] + c["write_1h"] + c["read"]
+        if tot <= 0:
+            continue
+        idle_sec = c["idle_sec"]
+        if idle_sec is None and c["ts_sec"] is not None and prev_ts is not None and c["ts_sec"] >= prev_ts:
+            idle_sec = int(round(c["ts_sec"] - prev_ts))
+        if c["ts_sec"] is not None:
+            prev_ts = c["ts_sec"]
+        eff_units = c["uncached"] * 1.0 + c["write_5m"] * 1.25 + c["write_1h"] * 2.0 + c["read"] * 0.1
+        parsed_turns.append(
+            {
+                "idle_sec": idle_sec,
+                "uncached": c["uncached"],
+                "write_5m": c["write_5m"],
+                "write_1h": c["write_1h"],
+                "read": c["read"],
+                "total": tot,
+                "eff_units": eff_units,
+            }
+        )
+
+    if not parsed_turns:
+        return {
+            "turns": 0,
+            "total_input_tokens": 0,
+            "uncached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "cache_read_tokens": 0,
+            "hit_ratio": 0.0,
+            "effective_input_multiplier": 1.0,
+            "projected_healthy_multiplier": 1.0,
+            "detected_issues": ["unparseable_trace"],
+            "recommended_fixes": [
+                "Provide JSON array, JSONL lines, single usage JSON, or console text containing input_tokens / prompt_tokens / cache_read_input_tokens / cached_tokens."
+            ],
+            "web_tool": "https://docs.byesu.com/en/tools/prompt-cache-analyzer",
+        }
+
+    total_uncached = sum(t["uncached"] for t in parsed_turns)
+    total_write_5m = sum(t["write_5m"] for t in parsed_turns)
+    total_write_1h = sum(t["write_1h"] for t in parsed_turns)
+    total_write = total_write_5m + total_write_1h
+    total_read = sum(t["read"] for t in parsed_turns)
+    total_input = total_uncached + total_write + total_read
+    effective_units = sum(t["eff_units"] for t in parsed_turns)
+    max_turn_input = max(t["total"] for t in parsed_turns)
+    write_turns = sum(1 for t in parsed_turns if (t["write_5m"] + t["write_1h"]) > 0)
+    over_5m_write_gaps = sum(
+        1 for t in parsed_turns if (t["write_5m"] + t["write_1h"]) > 0 and t["idle_sec"] is not None and t["idle_sec"] > 300
+    )
+
+    hit_ratio = total_read / total_input if total_input > 0 else 0.0
+    eff_mult = effective_units / total_input if total_input > 0 else 1.0
+
+    # Projected healthy 0.1x cache multiplier across the same turn sequence
+    proj_units = 0.0
+    if len(parsed_turns) >= 2:
+        cached_prefix = 0
+        for idx, tr in enumerate(parsed_turns):
+            explicit_block = tr["write_5m"] + tr["write_1h"] + tr["read"]
+            cand_prefix = explicit_block if explicit_block >= 1024 else (int(tr["total"] * 0.93) if tr["total"] >= 1024 else 0)
+            if cand_prefix < 1024:
+                proj_units += tr["total"] * 1.0
+                continue
+            if idx == 0 or cached_prefix == 0:
+                cached_prefix = cand_prefix
+                tail = max(0, tr["total"] - cached_prefix)
+                proj_units += cached_prefix * 1.25 + tail * 1.0
+            else:
+                read_block = min(cached_prefix, cand_prefix)
+                delta_write = (cand_prefix - cached_prefix) if cand_prefix > cached_prefix + 512 else 0
+                cached_prefix = read_block + delta_write
+                tail = max(0, tr["total"] - read_block - delta_write)
+                proj_units += read_block * 0.1 + delta_write * 1.25 + tail * 1.0
+    else:
+        t0 = parsed_turns[0]
+        if t0["total"] >= 1024:
+            pref = int(t0["total"] * 0.92)
+            tail = t0["total"] - pref
+            proj_units = (pref * 1.25 + pref * 9 * 0.1 + tail * 10 * 1.0) / 10.0
+        else:
+            proj_units = float(t0["total"])
+
+    proj_units = min(proj_units, effective_units)
+    proj_mult = proj_units / total_input if total_input > 0 else 1.0
+
+    detected_issues = []
+    recommended_fixes = []
+
+    is_ttl_thrashing = total_write > 0 and (
+        over_5m_write_gaps > 0
+        or (write_turns >= 2 and (eff_mult > 1.02 or total_read < total_write * 0.5))
+        or (len(parsed_turns) == 1 and total_read == 0 and eff_mult > 1.15)
+    )
+    if is_ttl_thrashing:
+        detected_issues.append(
+            {
+                "code": "ttl_thrashing",
+                "severity": "critical",
+                "summary": f"Repeated cache writes across {write_turns} turn(s) ({over_5m_write_gaps} idle gap(s) > 5m), raising effective multiplier to {eff_mult:.2f}x.",
+            }
+        )
+        recommended_fixes.append(
+            "Batch turns within <5m so sliding ephemeral TTL refreshes free; enable 1h TTL (2.0x write) only when >=9 reads/hr; or route pause-heavy code reviews to GPT-6.2 (30m-1h automatic cache) or DeepSeek V4 (0 write surcharge)."
+        )
+
+    if max_turn_input >= 4096 and total_read == 0 and (over_5m_write_gaps == 0 or total_write == 0):
+        detected_issues.append(
+            {
+                "code": "zero_hits_large_context",
+                "severity": "critical",
+                "summary": f"Zero cached reads across prompts up to {max_turn_input} tokens (prefix byte mutation or stripped cache_control).",
+            }
+        )
+        recommended_fixes.append(
+            "Remove dynamic timestamps/UUIDs from system prompt before cache_control, sort MCP tool schemas deterministically, and set ANTHROPIC_BASE_URL=https://byesu.com (without /v1) for native /v1/messages passthrough."
+        )
+
+    if 0 < max_turn_input < 4096 and total_read == 0:
+        detected_issues.append(
+            {
+                "code": "sub_threshold_prefix",
+                "severity": "warning",
+                "summary": f"Max turn input ({max_turn_input} tokens) is below model minimum cacheable prefix floor (1,024 tokens on Opus/Sonnet 5.5 & GPT-6.2; 2,048-4,096 on Haiku 5.5).",
+            }
+        )
+        recommended_fixes.append(
+            "Ensure static system + tools prefix exceeds 1,024 tokens (Opus 5.5 / Sonnet 5.5 / GPT-6.2) or 2,048-4,096 tokens (Haiku 5.5) before expecting cache hits."
+        )
+
+    if len(parsed_turns) >= 3 and max_turn_input >= 4096 and total_read > 0 and hit_ratio < 0.5 and not is_ttl_thrashing:
+        detected_issues.append(
+            {
+                "code": "partial_prefix_leak",
+                "severity": "warning",
+                "summary": f"Low cache read coverage ({hit_ratio:.2f} ratio); growing tool schemas or conversation history sit outside cache breakpoints.",
+            }
+        )
+        recommended_fixes.append(
+            "Advance a rolling cache_control breakpoint onto the latest stable conversation turn (Anthropic /v1/messages supports up to 4 breakpoints)."
+        )
+
+    return {
+        "turns": len(parsed_turns),
+        "total_input_tokens": total_input,
+        "uncached_input_tokens": total_uncached,
+        "cache_write_tokens": total_write,
+        "cache_read_tokens": total_read,
+        "hit_ratio": round(hit_ratio, 4),
+        "effective_input_multiplier": round(eff_mult, 4),
+        "projected_healthy_multiplier": round(proj_mult, 4),
+        "detected_issues": detected_issues,
+        "recommended_fixes": recommended_fixes,
+        "native_config": {
+            "anthropic_base_url": "https://byesu.com",
+            "openai_base_url": "https://byesu.com/v1",
+        },
+        "web_tool": "https://docs.byesu.com/en/tools/prompt-cache-analyzer",
+    }
+
+
 def call_tool(name, args):
     if name == "get_llm_benchmarks":
         raw = _http_get("https://byesu.com/benchmarks/latest.json", accept="application/json")
@@ -597,6 +1026,12 @@ def call_tool(name, args):
 
     if name == "get_gateway_overview":
         return _http_get("https://byesu.com/llms.txt", accept="text/plain")
+
+    if name == "analyze_cache_trace":
+        trace_text = args.get("trace_text") or ""
+        if not isinstance(trace_text, str):
+            trace_text = json.dumps(trace_text, ensure_ascii=False)
+        return json.dumps(analyze_cache_trace(trace_text), ensure_ascii=False, indent=2)
 
     raise ValueError(f"Unknown tool: {name}")
 
