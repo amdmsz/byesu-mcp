@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "byesu-mcp"
-version = "0.4.0"
-description = "Zero-dependency read-only MCP server (13 tools + MCP resources & prompts), Composite GitHub Action (--ci-scan), and Coding Agent Skill for weekly real-traffic LLM API benchmarks (CC BY 4.0), repo deprecation & strict schema CI gating, 4K multimodal vision/image TCO math, multi-model TTFT failover configs, B2B upstream peering, prompt cache analyzer, 34 error guides, and 46 client setups."
+version = "0.5.0"
+description = "Zero-dependency read-only MCP server (14 tools + MCP resources & prompts), Composite GitHub Action (--ci-scan), and Coding Agent Skill for weekly real-traffic LLM API benchmarks (CC BY 4.0), coding agent environment diagnostics (diagnose_agent_env), repo deprecation & strict schema CI gating, 4K multimodal vision/image TCO math, multi-model TTFT failover configs, B2B upstream peering, prompt cache analyzer, 34 error guides, and 46 client setups."
 readme = "README.md"
-license = {text = "MIT"}
-requires-python = ">=3.8"
+license = "MIT"
+requires-python = ">=3.9"
 authors = [{name = "byesu", email = "support@byesu.com"}]
-keywords = ["mcp", "model-context-protocol", "llm-benchmarks", "openai", "anthropic", "claude-code", "cursor"]
+keywords = ["mcp", "model-context-protocol", "llm-benchmarks", "openai", "anthropic", "claude-code", "cursor", "codex"]
 dependencies = []
 
 [project.urls]

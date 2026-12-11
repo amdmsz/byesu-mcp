@@ -3,8 +3,8 @@
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only,
 and includes a zero-dependency `--ci-scan` CLI mode for GitHub Actions & pre-deploy checks.
-Exposes thirteen read-only developer tools, three MCP resources, and three MCP prompts:
-  Tools (13):
+Exposes fourteen read-only developer tools, three MCP resources, and three MCP prompts:
+  Tools (14):
     - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
     - audit_model_deprecations: scans snippets or model IDs for 2026-2027 shutdowns & silent reroutes
     - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
@@ -18,6 +18,7 @@ Exposes thirteen read-only developer tools, three MCP resources, and three MCP p
     - generate_upstream_peering_config: generates ready-to-paste New-API, One-API & LiteLLM B2B upstream channel configs
     - estimate_multimodal_4k_batch: exact Claude 5.5 / GPT-6.2 / Gemini 4 vision tile-token math & flat-rate 4K batch TCO
     - generate_failover_router_config: multi-model TTFT circuit-breaker & failover configs (LiteLLM YAML, Python, TypeScript)
+    - diagnose_agent_env: masks sk-*** secrets & diagnoses coding agent .env / settings.json / config.toml / curl traps
   Resources (3):
     - byesu://gateway/endpoints
     - byesu://deprecations/2026
@@ -38,16 +39,19 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.4.0"}
+SERVER_VERSION = "0.5.0"
+SERVER_INFO = {"name": "byesu-mcp", "version": SERVER_VERSION}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.4.0 (+https://byesu.com)"
+USER_AGENT = f"byesu-mcp/{SERVER_VERSION} (+https://byesu.com)"
 
 DEPRECATIONS_FEED_URL = "https://docs.byesu.com/data/deprecations-2026.json"
 BENCHMARKS_FEED_URL = "https://byesu.com/benchmarks/latest.json"
 DEPRECATION_CLI_ONE_LINER = "curl -fsSL https://docs.byesu.com/setup/check-deprecations.py | python3 - ."
 DUAL_PROTOCOL_DOCTOR_CLI = "curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN"
+AGENT_ENV_DOCTOR_CLI = "curl -fsSL https://docs.byesu.com/setup/doctor-env.py | python3"
 
 REGION_ORIGINS = {
     "global": "https://byesu.com",
@@ -788,6 +792,32 @@ TOOLS = [
                     "description": "Gateway region: 'global' (byesu.com), 'cn' (byesu.si), or 'ru' (ru.byesu.com).",
                 },
             },
+        },
+    },
+    {
+        "name": "diagnose_agent_env",
+        "description": "Diagnose coding agent .env, shell exports, Claude Code settings.json, Codex config.toml, Cursor/Cline JSON, or curl snippets (masking sk-*** secrets) for ANTHROPIC_BASE_URL trailing /v1, OPENAI_BASE_URL missing /v1, dual Anthropic auth conflicts, proxy hijacks, image models used as chat models, retired/invalid model IDs, and /v1/messages max_tokens or temperature/top_p traps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "config_text": {
+                    "type": "string",
+                    "description": "Raw .env, shell exports, Claude Code settings.json, Codex config.toml, Cursor/Cline JSON, or curl snippet (any sk-... tokens are automatically masked as sk-***).",
+                },
+                "client": {
+                    "type": "string",
+                    "enum": ["auto", "claude-code", "cursor", "codex", "cline", "openai-sdk"],
+                    "default": "auto",
+                    "description": "Target client hint (default 'auto').",
+                },
+                "region": {
+                    "type": "string",
+                    "enum": ["global", "cn", "ru"],
+                    "default": "global",
+                    "description": "Gateway region for clean replacement configs: 'global' (https://byesu.com), 'cn' (https://byesu.si), or 'ru' (https://ru.byesu.com).",
+                },
+            },
+            "required": ["config_text"],
         },
     },
 ]
@@ -2175,6 +2205,7 @@ def build_gateway_endpoints_resource():
             "Kimi": {"models": KIMI_MODELS},
         },
         "diagnostic_cli_one_liners": {
+            "agent_env_doctor": AGENT_ENV_DOCTOR_CLI,
             "dual_protocol_doctor": DUAL_PROTOCOL_DOCTOR_CLI,
             "repo_deprecation_scanner": DEPRECATION_CLI_ONE_LINER,
             "repo_deprecation_scanner_strict_ci": f"{DEPRECATION_CLI_ONE_LINER} --strict",
@@ -2678,6 +2709,495 @@ def analyze_cache_trace(trace_text: str):
     }
 
 
+_SECRET_SK_RE = re.compile(r"sk-(?!\*\*\*)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+VALID_DIAGNOSE_CLIENTS = ("auto", "claude-code", "cursor", "codex", "cline", "openai-sdk")
+
+PURE_IMAGE_GENERATION_MODELS = (
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6",
+    "gpt-image-2.5",
+    "gpt-image-2",
+    "gpt-image-1.5-2025-12-16",
+    "gpt-image-1.5",
+    "gpt-image-1-mini",
+    "gpt-image-1",
+    "chatgpt-image-latest",
+    "dall-e-3",
+    "dall-e-2",
+    "gemini-nano-banana-3-ultra",
+    "gemini-3.0-pro-image-ultra",
+    "gemini-nano-banana-2.1-ultra",
+    "gemini-3.1-flash-image-ultra",
+)
+
+_PURE_IMAGE_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])("
+    + "|".join(re.escape(m) for m in sorted(PURE_IMAGE_GENERATION_MODELS, key=lambda s: (-len(s), s)))
+    + r")(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+
+_EXTRA_RETIRED_OR_INVALID_MODELS = [
+    {
+        "vendor": "Google",
+        "legacy_ids": ["gemini-3-flash", "gemini-3.0-flash", "gemini-3-flash-preview"],
+        "action": "invalid_or_retired_404",
+        "effective_date": "2026-12-01",
+        "official_replacement": "gemini-3.8-flash",
+        "byesu_model": "gemini-3.8-flash",
+        "breaking_changes": [
+            "gemini-3-flash is not an active production model ID; use gemini-3.8-flash for low-latency Flash workloads.",
+        ],
+    },
+    {
+        "vendor": "Google",
+        "legacy_ids": ["gemini-3-pro", "gemini-3.0-pro", "gemini-3-pro-preview"],
+        "action": "invalid_or_retired_404",
+        "effective_date": "2026-12-01",
+        "official_replacement": "gemini-4-neon",
+        "byesu_model": "gemini-4-neon",
+        "breaking_changes": [
+            "Migrate legacy Gemini 3 Pro identifiers to gemini-4-neon (low TTFT) or gemini-4-carbon (frontier reasoning).",
+        ],
+    },
+    {
+        "vendor": "Anthropic",
+        "legacy_ids": [
+            "claude-3-5-sonnet",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-sonnet-latest",
+            "claude-3-7-sonnet",
+            "claude-3-7-sonnet-20250219",
+            "claude-3-7-sonnet-latest",
+            "claude-sonnet-4-0",
+        ],
+        "action": "retired_404",
+        "effective_date": "2026-11-30",
+        "official_replacement": "claude-sonnet-5-5",
+        "byesu_model": "claude-sonnet-5-5",
+        "breaking_changes": [
+            "Retired Claude Sonnet generation returning HTTP 404 not_found_error; upgrade to claude-sonnet-5-5.",
+        ],
+    },
+    {
+        "vendor": "Anthropic",
+        "legacy_ids": ["claude-3-opus", "claude-3-opus-20240229", "claude-opus-4-0"],
+        "action": "retired_404",
+        "effective_date": "2026-11-30",
+        "official_replacement": "claude-opus-5-5",
+        "byesu_model": "claude-opus-5-5",
+        "breaking_changes": [
+            "Retired Claude Opus generation returning HTTP 404 not_found_error; upgrade to claude-opus-5-5.",
+        ],
+    },
+    {
+        "vendor": "OpenAI",
+        "legacy_ids": ["o1", "o1-preview", "o1-pro"],
+        "action": "hard_shutdown_404",
+        "effective_date": "2026-12-11",
+        "official_replacement": "gpt-6.2-sol",
+        "byesu_model": "gpt-6.2-sol",
+        "breaking_changes": [
+            "Retired OpenAI o1 series; migrate to gpt-6.2-sol with max_completion_tokens or max_output_tokens.",
+        ],
+    },
+    {
+        "vendor": "OpenAI",
+        "legacy_ids": ["o1-mini", "o3-mini", "o4-mini"],
+        "action": "hard_shutdown_404",
+        "effective_date": "2026-12-11",
+        "official_replacement": "gpt-6.1-sol",
+        "byesu_model": "gpt-6.1-sol",
+        "breaking_changes": [
+            "Retired OpenAI mini reasoning series; migrate to gpt-6.1-sol.",
+        ],
+    },
+]
+
+
+def _mask_secrets(text):
+    return _SECRET_SK_RE.sub("sk-***", str(text or ""))
+
+
+def _mask_secrets_obj(obj):
+    if isinstance(obj, str):
+        return _mask_secrets(obj)
+    if isinstance(obj, list):
+        return [_mask_secrets_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _mask_secrets_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _extract_nonempty_var_values(var_name, text):
+    vals = []
+    pattern = rf"""(?i)(?<![A-Za-z0-9_]){re.escape(var_name)}(?![A-Za-z0-9_])\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',;}}\]]+)"""
+    for m in re.finditer(pattern, text):
+        val = m.group(1).strip().strip("\"'").strip()
+        if val and val.lower() not in ("null", "none", "false", "unset"):
+            vals.append(val)
+    return vals
+
+
+def diagnose_agent_env(config_text, client="auto", region="global"):
+    raw_text = str(config_text or "")
+    client_key = (client or "auto").strip().lower()
+    if client_key not in VALID_DIAGNOSE_CLIENTS:
+        raise ValueError(
+            f"Invalid client '{client}': choose from {', '.join(VALID_DIAGNOSE_CLIENTS)}."
+        )
+    reg = (region or "global").strip().lower()
+    if reg not in REGION_ORIGINS:
+        raise ValueError(f"Invalid region '{region}': choose from 'global', 'cn', or 'ru'.")
+
+    origin = REGION_ORIGINS[reg]
+    openai_base = f"{origin}/v1"
+
+    secrets_masked_count = len(_SECRET_SK_RE.findall(raw_text))
+    active_lines = [
+        ln for ln in raw_text.splitlines() if not re.match(r"^\s*(?:#|//)", ln)
+    ]
+    active_text = "\n".join(active_lines)
+
+    if client_key == "auto":
+        if re.search(r"\[model_providers|\bwire_api\b|\bcodex\b", active_text, re.IGNORECASE):
+            detected_client = "codex"
+        elif re.search(
+            r"\bANTHROPIC_(?:BASE_URL|AUTH_TOKEN|API_KEY|MODEL|DEFAULT_HAIKU_MODEL)\b|/v1/(?:v1/)?messages\b|Anthropic\s*\(",
+            active_text,
+        ):
+            detected_client = "claude-code"
+        elif re.search(r"\bopenAiBaseUrl\b|\bcline\b", active_text, re.IGNORECASE):
+            detected_client = "cline"
+        elif re.search(r"\boverrideOpenAIBaseUrl\b|\bcursor\b", active_text, re.IGNORECASE):
+            detected_client = "cursor"
+        else:
+            detected_client = "openai-sdk"
+    else:
+        detected_client = client_key
+
+    issues = []
+
+    # 1) ANTHROPIC_BASE_URL trailing /v1 (causes /v1/v1/messages HTTP 404)
+    bad_anthropic_urls = []
+    for var_n in ("ANTHROPIC_BASE_URL", "anthropicBaseUrl"):
+        for val in _extract_nonempty_var_values(var_n, active_text):
+            if val.startswith(("http://", "https://")):
+                norm = val.rstrip("/")
+                if norm.endswith("/v1") or norm.endswith("/v1/messages"):
+                    bad_anthropic_urls.append(val)
+    for m_sdk in re.finditer(r"""Anthropic\s*\([^)]*base_url\s*=\s*["'](https?://[^"']+)["']""", active_text):
+        val = m_sdk.group(1)
+        if val.rstrip("/").endswith("/v1"):
+            bad_anthropic_urls.append(val)
+    doubled_v1_match = re.search(r"""https?://[^\s"']+/v1/v1/messages\b""", active_text)
+    if bad_anthropic_urls or doubled_v1_match:
+        sample = bad_anthropic_urls[0] if bad_anthropic_urls else doubled_v1_match.group(0)
+        issues.append(
+            {
+                "severity": "error",
+                "code": "anthropic_base_url_trailing_v1",
+                "explanation": (
+                    f"ANTHROPIC_BASE_URL ('{sample}') includes a trailing '/v1', causing Claude Code and "
+                    "Anthropic SDKs to send POST /v1/v1/messages and fail with HTTP 404."
+                ),
+                "fix": f"Set ANTHROPIC_BASE_URL to '{origin}' (root origin WITHOUT '/v1').",
+            }
+        )
+
+    # 2) OPENAI_BASE_URL missing /v1
+    bad_openai_urls = []
+    for var_n in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "openAiBaseUrl", "openaiBaseUrl", "overrideOpenAIBaseUrl"):
+        for val in _extract_nonempty_var_values(var_n, active_text):
+            if val.startswith(("http://", "https://")):
+                p = urllib.parse.urlparse(val.rstrip("/")).path
+                if not p or (not p.endswith("/v1") and "/v1/" not in p):
+                    bad_openai_urls.append(val)
+    for m_oai in re.finditer(r"""(?:Async)?OpenAI\s*\([^)]*base_url\s*=\s*["'](https?://[^"']+)["']""", active_text):
+        val = m_oai.group(1)
+        p = urllib.parse.urlparse(val.rstrip("/")).path
+        if not p or (not p.endswith("/v1") and "/v1/" not in p):
+            bad_openai_urls.append(val)
+    if detected_client in ("codex", "cursor", "cline", "openai-sdk"):
+        for ln in active_lines:
+            if "Anthropic(" in ln or re.search(r"ANTHROPIC_BASE_URL", ln, re.IGNORECASE):
+                continue
+            for m_bu in re.finditer(r"""(?i)(?<![A-Za-z0-9_])base_url\s*[:=]\s*["'](https?://[^"']+)["']""", ln):
+                val = m_bu.group(1)
+                p = urllib.parse.urlparse(val.rstrip("/")).path
+                if not p or (not p.endswith("/v1") and "/v1/" not in p):
+                    bad_openai_urls.append(val)
+    for m_ep in re.finditer(
+        r"""(https?://(?:byesu\.com|byesu\.si|ru\.byesu\.com))/(?:chat/completions|responses|images/generations|images/edits)\b""",
+        active_text,
+        re.IGNORECASE,
+    ):
+        bad_openai_urls.append(m_ep.group(0))
+    if bad_openai_urls:
+        issues.append(
+            {
+                "severity": "error",
+                "code": "openai_base_url_missing_v1",
+                "explanation": (
+                    f"OpenAI-compatible base URL ('{bad_openai_urls[0]}') is missing the '/v1' suffix, causing "
+                    "'/chat/completions' or '/responses' calls to hit non-existent root paths (HTTP 404)."
+                ),
+                "fix": f"Set OPENAI_BASE_URL / base_url to '{openai_base}' (include '/v1').",
+            }
+        )
+
+    # 3) Dual Anthropic auth conflict (ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN both present)
+    has_anth_key = bool(_extract_nonempty_var_values("ANTHROPIC_API_KEY", active_text))
+    has_anth_tok = bool(_extract_nonempty_var_values("ANTHROPIC_AUTH_TOKEN", active_text))
+    has_dual_curl_headers = bool(
+        re.search(r"(?i)\bx-api-key\s*:", active_text)
+        and re.search(r"(?i)\bAuthorization\s*:\s*Bearer\b", active_text)
+    )
+    if (has_anth_key and has_anth_tok) or has_dual_curl_headers:
+        issues.append(
+            {
+                "severity": "error",
+                "code": "dual_anthropic_auth_conflict",
+                "explanation": (
+                    "Both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN (or simultaneous x-api-key and Bearer headers) "
+                    "are present, triggering Claude Code CLI auth conflicts and HTTP 401 mismatches."
+                ),
+                "fix": (
+                    "Keep only ANTHROPIC_AUTH_TOKEN in ~/.claude/settings.json and unset ANTHROPIC_API_KEY "
+                    "in ~/.zshrc / ~/.bashrc (or send a single auth header)."
+                ),
+            }
+        )
+
+    # 4) Proxy hijack (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY set without byesu.com in NO_PROXY)
+    active_proxies = []
+    for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        if _extract_nonempty_var_values(pvar, active_text):
+            active_proxies.append(pvar)
+    if re.search(r"""(?:^|\s)(?:--proxy|-x)\s+["']?(?:https?|socks5h?)://""", active_text):
+        active_proxies.append("--proxy")
+    if active_proxies:
+        no_proxy_raw = _extract_nonempty_var_values("NO_PROXY", active_text)
+        for m_np in re.finditer(r"""--noproxy\s+("[^"]*"|'[^']*'|[^\s"']+)""", active_text):
+            no_proxy_raw.append(m_np.group(1).strip("\"'"))
+        no_proxy_hosts = {
+            tok.strip().lower().lstrip(".")
+            for chunk in no_proxy_raw
+            for tok in re.split(r"[,\s]+", chunk)
+            if tok.strip()
+        }
+        if "*" not in no_proxy_hosts and "byesu.com" not in no_proxy_hosts:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "proxy_hijack_missing_no_proxy",
+                    "explanation": (
+                        f"Proxy variable(s) ({', '.join(active_proxies)}) are set without 'byesu.com' in NO_PROXY, "
+                        "which routes SSE streams through local HTTP/TUN proxies and causes TLS errors, 502/524 drops, "
+                        "or buffered fake-streaming latency spikes."
+                    ),
+                    "fix": (
+                        'Set NO_PROXY="localhost,127.0.0.1,byesu.com,.byesu.com,byesu.si" '
+                        "(and lowercase no_proxy) so gateway requests connect directly."
+                    ),
+                }
+            )
+
+    # 5) Pure image generation model set as chat/code model instead of /v1/images/generations
+    is_dedicated_images_call = bool(
+        re.search(r"/images/(?:generations|edits)\b|\bimages\.(?:generate|edit)\b", active_text, re.IGNORECASE)
+        and not re.search(
+            r"/v1/(?:v1/)?messages\b|/chat/completions\b|/responses\b|\bANTHROPIC_(?:MODEL|DEFAULT_)|\[model_providers",
+            active_text,
+            re.IGNORECASE,
+        )
+    )
+    image_chat_hits = []
+    if not is_dedicated_images_call:
+        for ln in active_lines:
+            if re.match(r"""^\s*(?:export\s+)?["']?(?:IMAGE_MODEL|MEDIA_MODEL|IMG_MODEL)["']?\s*[:=]""", ln, re.IGNORECASE):
+                continue
+            for m_img in _PURE_IMAGE_MODEL_RE.finditer(ln):
+                canon_img = m_img.group(1).lower()
+                if canon_img not in image_chat_hits:
+                    image_chat_hits.append(canon_img)
+    if image_chat_hits:
+        joined_imgs = ", ".join(image_chat_hits)
+        issues.append(
+            {
+                "severity": "error",
+                "code": "image_model_as_chat_model",
+                "explanation": (
+                    f"Pure image generation model(s) ({joined_imgs}) are configured as a chat/coding model. "
+                    "Image models cannot serve /v1/messages, /v1/chat/completions, or /v1/responses and require "
+                    "a dedicated 'media' ('media-gen') group token on POST /v1/images/generations."
+                ),
+                "fix": (
+                    f"Replace {joined_imgs} in your chat/coding config with 'claude-opus-5-5', 'claude-sonnet-5-5', "
+                    f"or 'gpt-6.2-sol' (on the 'auto' token group), and call POST {openai_base}/images/generations "
+                    "with a 'media' group token for image generation."
+                ),
+            }
+        )
+
+    # 6) Retired or invalid model IDs with exact replacement mapping
+    feed, _ = _get_deprecations_feed()
+    combined_entries = list(feed.get("entries") or []) + _EXTRA_RETIRED_OR_INVALID_MODELS
+    ret_re, ret_lookup, ret_canon = _build_strict_model_matcher(combined_entries)
+    seen_retired = set()
+    if ret_re is not None:
+        for ln in active_lines:
+            for m_ret in ret_re.finditer(ln):
+                low_id = m_ret.group(1).lower()
+                canon_id = ret_canon.get(low_id, m_ret.group(1))
+                if canon_id in seen_retired:
+                    continue
+                if low_id in image_chat_hits:
+                    continue
+                seen_retired.add(canon_id)
+                entry = ret_lookup[low_id]
+                replacement = entry.get("byesu_model") or entry.get("official_replacement") or "gpt-6.2-sol"
+                action = entry.get("action") or "retired_404"
+                sev = "warning" if action == "silent_reroute" else "error"
+                eff_date = entry.get("effective_date") or "2026-12"
+                extra_notes = entry.get("breaking_changes") or []
+                note_suffix = f" ({extra_notes[0]})" if extra_notes else ""
+                issues.append(
+                    {
+                        "severity": sev,
+                        "code": "retired_or_invalid_model_id",
+                        "model": canon_id,
+                        "replacement_model": replacement,
+                        "explanation": (
+                            f"Model ID '{canon_id}' ({entry.get('vendor', 'Vendor')}, {action} effective {eff_date}) "
+                            f"is retired, invalid, or silently rerouted.{note_suffix}"
+                        ),
+                        "fix": f"Replace '{canon_id}' with '{replacement}'.",
+                    }
+                )
+
+    # 7) Missing max_tokens or Claude 5.5 deprecated temperature / top_p in /v1/messages payloads
+    has_messages_url = bool(re.search(r"/v1/(?:v1/)?messages(?!\s*/count_tokens)\b", active_text, re.IGNORECASE))
+    has_messages_sdk = bool(re.search(r"\bmessages\.create\s*\(", active_text))
+    has_messages_array = bool(re.search(r"""["']?messages["']?\s*[:=]\s*\[""", active_text))
+    has_claude_model = bool(re.search(r"\bclaude-[a-z0-9.-]+", active_text, re.IGNORECASE))
+    is_openai_endpoint = bool(
+        re.search(r"/chat/completions\b|/responses\b|\bchat\.completions\.create\b|\bresponses\.create\b", active_text)
+    )
+    has_body_flag = bool(re.search(r"(?:^|\s)(?:-d|--data|--data-raw|--data-binary|--json)\b", active_text))
+    is_messages_payload = (
+        (has_messages_url and (has_messages_array or has_body_flag))
+        or has_messages_sdk
+        or (
+            has_messages_array
+            and has_claude_model
+            and not is_openai_endpoint
+            and "max_completion_tokens" not in active_text
+        )
+    )
+
+    if is_messages_payload:
+        has_max_tokens = bool(
+            re.search(r"""(?<![A-Za-z0-9_])["']?max_tokens["']?(?![A-Za-z0-9_])\s*[:=]""", active_text)
+        )
+        if not has_max_tokens:
+            issues.append(
+                {
+                    "severity": "error",
+                    "code": "messages_missing_max_tokens",
+                    "explanation": (
+                        "Anthropic POST /v1/messages payload omits the required 'max_tokens' field, which "
+                        "immediately fails with HTTP 400 invalid_request_error."
+                    ),
+                    "fix": 'Add "max_tokens": 4096 (or >= 16384 when thinking is enabled) to the /v1/messages request body.',
+                }
+            )
+
+    has_temp = bool(re.search(r"""(?<![A-Za-z0-9_])["']?temperature["']?(?![A-Za-z0-9_])\s*[:=]""", active_text))
+    has_top_p = bool(re.search(r"""(?<![A-Za-z0-9_])["']?top_p["']?(?![A-Za-z0-9_])\s*[:=]""", active_text))
+    has_claude_5_5 = bool(
+        re.search(r"\bclaude-(?:opus|sonnet|haiku)-5[-.]5\b|\bclaude-fable-5[-.]2\b", active_text, re.IGNORECASE)
+    )
+    if (has_temp or has_top_p) and (is_messages_payload or has_claude_5_5):
+        bad_sampling = [p for p, present in (("temperature", has_temp), ("top_p", has_top_p)) if present]
+        joined_sampling = ", ".join(bad_sampling)
+        issues.append(
+            {
+                "severity": "error",
+                "code": "claude_5_5_deprecated_temperature_top_p",
+                "explanation": (
+                    f"Deprecated sampling parameter(s) ({joined_sampling}) found in Claude 5.5 / /v1/messages payload; "
+                    "Anthropic API 2026-10-21 and adaptive/extended thinking reject custom temperature/top_p overrides with HTTP 400."
+                ),
+                "fix": f"Remove {joined_sampling} from the /v1/messages request body.",
+            }
+        )
+
+    claude_settings_obj = {
+        "env": {
+            "ANTHROPIC_BASE_URL": origin,
+            "ANTHROPIC_AUTH_TOKEN": "sk-***",
+            "ANTHROPIC_MODEL": "claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+            "NO_PROXY": "localhost,127.0.0.1,byesu.com,.byesu.com,byesu.si",
+        }
+    }
+    dotenv_clean = "\n".join(
+        [
+            f"# Anthropic Native (/v1/messages — omit /v1)",
+            f"ANTHROPIC_BASE_URL={origin}",
+            "ANTHROPIC_AUTH_TOKEN=sk-***",
+            "ANTHROPIC_MODEL=claude-opus-5-5",
+            "",
+            f"# OpenAI-Compatible (/v1/responses & /v1/chat/completions — include /v1)",
+            f"OPENAI_BASE_URL={openai_base}",
+            "OPENAI_API_KEY=sk-***",
+            "OPENAI_MODEL=gpt-6.2-sol",
+            "",
+            "# Bypass local proxies for direct SSE streaming",
+            "NO_PROXY=localhost,127.0.0.1,byesu.com,.byesu.com,byesu.si",
+        ]
+    )
+    codex_toml_clean = "\n".join(
+        [
+            'model = "gpt-6.2-sol"',
+            'model_provider = "byesu"',
+            "",
+            "[model_providers.byesu]",
+            'name = "Byesu API"',
+            f'base_url = "{openai_base}"',
+            'env_key = "BYESU_API_KEY"',
+            'wire_api = "responses"',
+        ]
+    )
+
+    payload = {
+        "healthy": len(issues) == 0,
+        "status": (
+            "healthy"
+            if not issues
+            else ("error" if any(i["severity"] == "error" for i in issues) else "warning")
+        ),
+        "detected_client": detected_client,
+        "region": reg,
+        "origin": origin,
+        "secrets_masked": secrets_masked_count,
+        "masked_config_preview": _mask_secrets(raw_text),
+        "issue_count": len(issues),
+        "issues": issues,
+        "clean_configs": {
+            "claude_settings_json": json.dumps(claude_settings_obj, indent=2),
+            "dotenv": dotenv_clean,
+            "codex_toml": codex_toml_clean,
+        },
+        "doctor_cli": AGENT_ENV_DOCTOR_CLI,
+        "cli_one_liner": AGENT_ENV_DOCTOR_CLI,
+    }
+    return _mask_secrets_obj(payload)
+
+
 def call_tool(name, args):
     if name == "get_llm_benchmarks":
         data, _ = _get_benchmarks_feed()
@@ -2798,6 +3318,19 @@ def call_tool(name, args):
         if not isinstance(trace_text, str):
             trace_text = json.dumps(trace_text, ensure_ascii=False)
         return json.dumps(analyze_cache_trace(trace_text), ensure_ascii=False, indent=2)
+
+    if name == "diagnose_agent_env":
+        raw_cfg = args.get("config_text")
+        if raw_cfg is None:
+            raw_cfg = ""
+        elif not isinstance(raw_cfg, str):
+            raw_cfg = json.dumps(raw_cfg, ensure_ascii=False)
+        res = diagnose_agent_env(
+            config_text=raw_cfg,
+            client=args.get("client", "auto"),
+            region=args.get("region", "global"),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
 
     raise ValueError(f"Unknown tool: {name}")
 

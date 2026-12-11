@@ -16,10 +16,11 @@ class TestByesuMcp(unittest.TestCase):
         byesu_mcp._FEED_CACHE.clear()
 
     def test_initialize_and_manifest_versions(self):
+        self.assertEqual(byesu_mcp.SERVER_VERSION, "0.5.0")
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.4.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.5.0")
         caps = resp["result"]["capabilities"]
         self.assertIn("tools", caps)
         self.assertIn("resources", caps)
@@ -29,18 +30,30 @@ class TestByesuMcp(unittest.TestCase):
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root_dir, "server.json"), "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.4.0")
-        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.4.0")
+        self.assertEqual(srv["version"], "0.5.0")
+        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.5.0")
         self.assertLessEqual(len(srv["description"]), 100)
 
         with open(os.path.join(root_dir, "pyproject.toml"), "r", encoding="utf-8") as fh:
             pyproject_txt = fh.read()
-        self.assertIn('version = "0.4.0"', pyproject_txt)
+        self.assertIn('name = "byesu-mcp"', pyproject_txt)
+        self.assertIn('version = "0.5.0"', pyproject_txt)
+        self.assertIn('requires-python = ">=3.9"', pyproject_txt)
+        self.assertIn('byesu-mcp = "byesu_mcp:main"', pyproject_txt)
+        self.assertIn('py-modules = ["byesu_mcp"]', pyproject_txt)
 
-    def test_tools_list_exposes_all_13_tools(self):
+        pypi_wf_path = os.path.join(root_dir, ".github", "workflows", "publish-pypi.yml")
+        self.assertTrue(os.path.isfile(pypi_wf_path))
+        with open(pypi_wf_path, "r", encoding="utf-8") as fh:
+            pypi_wf_txt = fh.read()
+        self.assertIn("id-token: write", pypi_wf_txt)
+        self.assertIn("pypa/gh-action-pypi-publish@release/v1", pypi_wf_txt)
+        self.assertIn("twine check dist/*", pypi_wf_txt)
+
+    def test_tools_list_exposes_all_14_tools(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in resp["result"]["tools"]]
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 14)
         self.assertEqual(
             names,
             [
@@ -57,6 +70,7 @@ class TestByesuMcp(unittest.TestCase):
                 "generate_upstream_peering_config",
                 "estimate_multimodal_4k_batch",
                 "generate_failover_router_config",
+                "diagnose_agent_env",
             ],
         )
 
@@ -707,6 +721,125 @@ class TestByesuMcp(unittest.TestCase):
         self.assertIn("npx skills add amdmsz/byesu-mcp", body)
         for agent_name in ("Claude Code", "Cursor", "Codex", "Cline", "Antigravity"):
             self.assertIn(agent_name, body)
+
+    def test_diagnose_agent_env_all_7_traps_secret_masking_and_clean_configs(self):
+        with patch.object(byesu_mcp, "_http_get", side_effect=OSError("offline")):
+            # 1) Combined broken config exercising secret masking + traps 1..6
+            broken_env = "\n".join(
+                [
+                    'ANTHROPIC_BASE_URL="https://byesu.com/v1"',
+                    'ANTHROPIC_AUTH_TOKEN="sk-ant-api03-LiveSecret987654321"',
+                    'ANTHROPIC_API_KEY="sk-byesu-DuplicateKey112233"',
+                    'OPENAI_BASE_URL="https://byesu.com"',
+                    'OPENAI_API_KEY="sk-proj-OpenAISecret556677"',
+                    'HTTPS_PROXY="http://127.0.0.1:7890"',
+                    'NO_PROXY="localhost,127.0.0.1"',
+                    'ANTHROPIC_MODEL="gpt-image-2.5"',
+                    'FALLBACK_1="gpt-5"',
+                    'FALLBACK_2="o3"',
+                    'FALLBACK_3="o3-pro"',
+                    'FALLBACK_4="gemini-2.5-pro"',
+                    'FALLBACK_5="gemini-2.5-flash"',
+                    'FALLBACK_6="gemini-3-flash"',
+                    'FALLBACK_7="claude-sonnet-4-5"',
+                ]
+            )
+            raw_json = byesu_mcp.call_tool(
+                "diagnose_agent_env",
+                {"config_text": broken_env, "client": "auto", "region": "global"},
+            )
+            # Zero secret leakage anywhere in output
+            self.assertNotIn("LiveSecret987654321", raw_json)
+            self.assertNotIn("DuplicateKey112233", raw_json)
+            self.assertNotIn("OpenAISecret556677", raw_json)
+            self.assertIn("sk-***", raw_json)
+
+            res = json.loads(raw_json)
+            self.assertFalse(res["healthy"])
+            self.assertEqual(res["secrets_masked"], 3)
+            self.assertEqual(
+                res["doctor_cli"],
+                "curl -fsSL https://docs.byesu.com/setup/doctor-env.py | python3",
+            )
+            codes = {i["code"] for i in res["issues"]}
+            self.assertIn("anthropic_base_url_trailing_v1", codes)
+            self.assertIn("openai_base_url_missing_v1", codes)
+            self.assertIn("dual_anthropic_auth_conflict", codes)
+            self.assertIn("proxy_hijack_missing_no_proxy", codes)
+            self.assertIn("image_model_as_chat_model", codes)
+            self.assertIn("retired_or_invalid_model_id", codes)
+
+            retired_map = {
+                i["model"]: i["replacement_model"]
+                for i in res["issues"]
+                if i["code"] == "retired_or_invalid_model_id"
+            }
+            self.assertEqual(retired_map["gpt-5"], "gpt-6.2-sol")
+            self.assertEqual(retired_map["o3"], "gpt-6.2-sol")
+            self.assertEqual(retired_map["o3-pro"], "gpt-6.2-sol")
+            self.assertEqual(retired_map["gemini-2.5-pro"], "gemini-4-neon")
+            self.assertEqual(retired_map["gemini-2.5-flash"], "gemini-3.8-flash")
+            self.assertEqual(retired_map["gemini-3-flash"], "gemini-3.8-flash")
+            self.assertEqual(retired_map["claude-sonnet-4-5"], "claude-sonnet-5-5")
+
+            # 2) Pure image models (gpt-image-2.6, gpt-image-2, dall-e-3) in Cursor/Codex chat config vs valid /v1/images/generations
+            for img_id in ("gpt-image-2.6", "gpt-image-2", "dall-e-3"):
+                img_res = json.loads(
+                    byesu_mcp.call_tool(
+                        "diagnose_agent_env",
+                        {"config_text": f'{{"model": "{img_id}", "openAiBaseUrl": "https://byesu.com/v1"}}', "client": "cline"},
+                    )
+                )
+                self.assertIn("image_model_as_chat_model", {i["code"] for i in img_res["issues"]})
+
+            valid_img_curl = (
+                'curl https://byesu.com/v1/images/generations '
+                '-H "Authorization: Bearer sk-mediaSecret999" '
+                '-d \'{"model":"gpt-image-2.5","prompt":"isometric server rack"}\''
+            )
+            valid_img_res = json.loads(byesu_mcp.call_tool("diagnose_agent_env", {"config_text": valid_img_curl}))
+            self.assertNotIn("image_model_as_chat_model", {i["code"] for i in valid_img_res["issues"]})
+
+            # 3) Trap 7: /v1/messages missing max_tokens AND Claude 5.5 deprecated temperature / top_p
+            bad_messages_curl = (
+                'curl https://byesu.com/v1/messages '
+                '-H "x-api-key: sk-msgSecret123" -H "anthropic-version: 2023-06-01" '
+                '-d \'{"model":"claude-opus-5-5","temperature":0.7,"top_p":0.9,"messages":[{"role":"user","content":"Hi"}]}\''
+            )
+            msg_res = json.loads(byesu_mcp.call_tool("diagnose_agent_env", {"config_text": bad_messages_curl}))
+            msg_codes = {i["code"] for i in msg_res["issues"]}
+            self.assertIn("messages_missing_max_tokens", msg_codes)
+            self.assertIn("claude_5_5_deprecated_temperature_top_p", msg_codes)
+
+            # 4) Regional clean_configs (global, cn, ru) and round-trip idempotency check
+            for reg, expected_origin in (
+                ("global", "https://byesu.com"),
+                ("cn", "https://byesu.si"),
+                ("ru", "https://ru.byesu.com"),
+            ):
+                reg_res = json.loads(
+                    byesu_mcp.call_tool(
+                        "diagnose_agent_env",
+                        {"config_text": "OPENAI_BASE_URL=https://byesu.com", "region": reg},
+                    )
+                )
+                self.assertEqual(reg_res["origin"], expected_origin)
+                clean = reg_res["clean_configs"]
+                parsed_claude = json.loads(clean["claude_settings_json"])
+                self.assertEqual(parsed_claude["env"]["ANTHROPIC_BASE_URL"], expected_origin)
+                self.assertIn(f"OPENAI_BASE_URL={expected_origin}/v1", clean["dotenv"])
+                self.assertIn(f'base_url = "{expected_origin}/v1"', clean["codex_toml"])
+
+                # Round-trip each generated clean config back into diagnose_agent_env -> 0 issues!
+                for cfg_key in ("claude_settings_json", "dotenv", "codex_toml"):
+                    rt = json.loads(
+                        byesu_mcp.call_tool(
+                            "diagnose_agent_env",
+                            {"config_text": clean[cfg_key], "region": reg},
+                        )
+                    )
+                    self.assertTrue(rt["healthy"], f"{cfg_key} ({reg}) had unexpected issues: {rt['issues']}")
+                    self.assertEqual(rt["issues"], [])
 
 
 if __name__ == "__main__":

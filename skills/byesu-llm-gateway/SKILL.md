@@ -1,21 +1,25 @@
 ---
 name: byesu-llm-gateway
-description: Configure, verify, benchmark, and troubleshoot multi-model OpenAI-compatible (/v1/chat/completions, /v1/responses, /v1/images/generations) and Anthropic-native (/v1/messages with 0.1x prompt caching and thinking signatures) LLM API workflows, scan repos for 2026-2027 model deprecations, and fix strict JSON schemas.
+description: Configure, verify, benchmark, and troubleshoot multi-model OpenAI-compatible (/v1/chat/completions, /v1/responses, /v1/images/generations) and Anthropic-native (/v1/messages with 0.1x prompt caching and thinking signatures) LLM API workflows, diagnose coding agent .env/settings.json/config.toml traps, scan repos for 2026-2027 model deprecations, and fix strict JSON schemas.
 ---
 
 # Byesu Multi-Model LLM Gateway & Protocol Engineering Skill
 
-Use this skill in **Claude Code, Cursor, Codex CLI, Cline, and Antigravity** (`npx skills add amdmsz/byesu-mcp`) whenever configuring multi-model LLM clients, troubleshooting HTTP `4xx/5xx` API errors, auditing 2026–2027 model retirements, optimizing `0.1x` prompt caching, or wiring production failover routers.
+Use this skill in **Claude Code, Cursor, Codex CLI, Cline, and Antigravity** (`npx skills add amdmsz/byesu-mcp`) whenever configuring multi-model LLM clients, diagnosing `.env` / `settings.json` / `config.toml` traps, troubleshooting HTTP `4xx/5xx` API errors, auditing 2026–2027 model retirements, optimizing `0.1x` prompt caching, or wiring production failover routers.
 
 ## 1. Companion MCP Server & Zero-Install CLI Tools
 
-Mount the zero-dependency `byesu-mcp` (`v0.4.0`, 13 read-only tools) if not already active:
+Mount the zero-dependency `byesu-mcp` (`v0.5.0`, 14 read-only tools) if not already active:
 
 ```bash
 claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
 ```
 
 Key CLI diagnostics (pure Python 3.9+ stdlib, zero external packages):
+- **1-Line Coding Agent Environment Doctor (`.env`, `~/.claude/settings.json`, `~/.codex/config.toml`, proxies & auth conflicts)**:
+  ```bash
+  curl -fsSL https://docs.byesu.com/setup/doctor-env.py | python3
+  ```
 - **Repo Deprecation & Strict Schema CI Audit**:
   ```bash
   python3 byesu_mcp.py --ci-scan . --strict --schema-glob "*schema*.json"
@@ -24,7 +28,7 @@ Key CLI diagnostics (pure Python 3.9+ stdlib, zero external packages):
   ```bash
   curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN
   ```
-- **Streaming TTFT, Fake-Stream Cadence & Stateful Prompt Cache Verifier (`llm-latency` `v0.4.0`)**:
+- **Streaming TTFT, Fake-Stream Cadence & Stateful Prompt Cache Verifier (`llm-latency` `v0.4.1`)**:
   ```bash
   LLM_API_KEY=sk-YOUR_TOKEN uvx --from git+https://github.com/amdmsz/llm-latency llm-latency \
     --api anthropic --base-url https://byesu.com --model claude-opus-5-5 \
@@ -53,12 +57,13 @@ Never mix Anthropic root URLs and OpenAI `/v1` base URLs:
 2. **Dec 15, 2026 Google Reroute & Jan 14, 2027 OpenAI Shutdown**: Pin `gemini-4-argon` workloads explicitly to `gemini-4-carbon` (deep reasoning) or `gemini-4-neon` (lower TTFT); migrate `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini` -> `gpt-6-luna` before `2027-01-14`.
 3. **Breaking Parameter Traps**:
    - Replace `max_tokens` on `gpt-6*` and OpenAI reasoning models with `max_completion_tokens` (`/v1/chat/completions`) or `max_output_tokens` (`/v1/responses`).
-   - Remove deprecated `speed: "fast"` on `claude-opus-4-8` (or upgrade to `claude-opus-5-5`).
+   - Always set `max_tokens` and omit deprecated `temperature` / `top_p` overrides on Claude 5.5 `/v1/messages` payloads; remove `speed: "fast"` on `claude-opus-4-8` (or upgrade to `claude-opus-5-5`).
    - For OpenAI `strict: true` Structured Outputs, every object node requires `"additionalProperties": false`, every property key listed in `"required"` (use nullable union `["string", "null"]` for optional fields), and `anyOf` instead of `oneOf` — auto-patch via `validate_strict_json_schema`.
 
-## 5. Recommended Agent Tool Dispatch (`byesu-mcp` `v0.4.0`)
+## 5. Recommended Agent Tool Dispatch (`byesu-mcp` `v0.5.0`)
 
-- **Repo Migration & CI Gate**: Call `scan_codebase_deprecations` (`strict=True`) or add `uses: amdmsz/byesu-mcp@v0.4.0` to `.github/workflows/`.
+- **Coding Agent Config & Environment Doctor**: Call `diagnose_agent_env` (`config_text`, optional `client`, `region`) to mask `sk-***` tokens, catch `ANTHROPIC_BASE_URL` trailing `/v1`, `OPENAI_BASE_URL` missing `/v1`, dual `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` conflicts, `HTTP_PROXY` hijacks missing `NO_PROXY`, image models in chat configs, retired model IDs, and `/v1/messages` payload traps.
+- **Repo Migration & CI Gate**: Call `scan_codebase_deprecations` (`strict=True`) or add `uses: amdmsz/byesu-mcp@v0.5.0` to `.github/workflows/`.
 - **Prompt Cache Cost Leaks**: Pass JSON/JSONL/console usage logs to `analyze_cache_trace` to spot `5m` TTL thrashing and stripped `cache_control`.
 - **Multimodal Vision & 4K Batch Planning**: Call `estimate_multimodal_4k_batch` to compare exact Claude 5.5 vs GPT-6.2 vs Gemini 4 vision tile token counts and flat-rate 4K image batch TCO.
 - **High-Availability Routing**: Call `generate_failover_router_config` (`coding_agent_ha`, `deep_reasoning`, `high_throughput`, `dec_2026_migration_shield`) for LiteLLM YAML, Python, and TypeScript TTFT circuit-breaker clients, or `generate_upstream_peering_config` for B2B `New-API` / `One-API` / `LiteLLM` channels.
