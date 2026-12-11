@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byesu-mcp"
-version = "0.6.0"
+version = "0.6.1"
 description = "Zero-dependency read-only MCP server (15 tools + MCP resources & prompts), Composite GitHub Action (--ci-scan), and Coding Agent Skill for weekly real-traffic LLM API benchmarks (CC BY 4.0), Batch vs 0.1x Prompt Cache ROI simulator (simulate_batch_vs_cache_roi), coding agent environment diagnostics (diagnose_agent_env), repo deprecation & strict schema CI gating, 4K multimodal vision/image TCO math, multi-model TTFT failover configs, B2B upstream peering, prompt cache analyzer, 34 error guides, and 46 client setups."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
 authors = [{name = "byesu", email = "support@byesu.com"}]
-keywords = ["mcp", "model-context-protocol", "llm-benchmarks", "openai", "anthropic", "claude-code", "cursor", "codex"]
+keywords = ["mcp", "model-context-protocol", "llm-benchmarks", "json-schema", "prompt-caching", "model-deprecation", "claude-code", "openai-responses", "anthropic", "cursor", "codex"]
 dependencies = []
 
 [project.urls]

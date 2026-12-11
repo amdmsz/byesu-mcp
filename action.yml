@@ -1,5 +1,5 @@
 name: "LLM Model Deprecation & Strict Schema Gate (byesu)"
-description: "Zero-dependency CI gate (v0.6.0) for 2026-2027 retired/rerouted LLM model IDs, breaking parameter traps, and strict JSON schemas."
+description: "Zero-dependency CI gate (v0.6.1) for 2026-2027 retired/rerouted LLM model IDs, breaking parameter traps, and strict JSON schemas."
 author: "byesu"
 
 branding:

@@ -9,7 +9,7 @@ Use this skill in **Claude Code, Cursor, Codex CLI, Cline, and Antigravity** (`n
 
 ## 1. Companion MCP Server & Zero-Install CLI Tools
 
-Mount the zero-dependency `byesu-mcp` (`v0.6.0`, 15 read-only tools) if not already active:
+Mount the zero-dependency `byesu-mcp` (`v0.6.1`, 15 read-only tools) if not already active:
 
 ```bash
 claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
@@ -28,11 +28,11 @@ Key CLI diagnostics (pure Python 3.9+ stdlib, zero external packages):
   ```bash
   curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN
   ```
-- **Streaming TTFT, Fake-Stream Cadence & Stateful Prompt Cache Verifier (`llm-latency` `v0.4.1`)**:
+- **Streaming TTFT, Fake-Stream Cadence, `thinking.signature` & Stateful Prompt Cache Verifier (`llm-latency` `v0.5.0`)**:
   ```bash
-  LLM_API_KEY=sk-YOUR_TOKEN uvx --from git+https://github.com/amdmsz/llm-latency llm-latency \
+  LLM_API_KEY=sk-YOUR_TOKEN uvx --from git+https://github.com/amdmsz/llm-latency@v0.5.0 llm-latency \
     --api anthropic --base-url https://byesu.com --model claude-opus-5-5 \
-    --verify-cache --detect-fake-stream --compare-baseline --markdown
+    --full-audit --compare-baseline --markdown
   ```
 
 ## 2. Wire Protocol & Endpoint Invariants
@@ -60,11 +60,11 @@ Never mix Anthropic root URLs and OpenAI `/v1` base URLs:
    - Always set `max_tokens` and omit deprecated `temperature` / `top_p` overrides on Claude 5.5 `/v1/messages` payloads; remove `speed: "fast"` on `claude-opus-4-8` (or upgrade to `claude-opus-5-5`).
    - For OpenAI `strict: true` Structured Outputs, every object node requires `"additionalProperties": false`, every property key listed in `"required"` (use nullable union `["string", "null"]` for optional fields), and `anyOf` instead of `oneOf` — auto-patch via `validate_strict_json_schema`.
 
-## 5. Recommended Agent Tool Dispatch (`byesu-mcp` `v0.6.0`)
+## 5. Recommended Agent Tool Dispatch (`byesu-mcp` `v0.6.1`)
 
 - **Async Batch (`0.50x`) vs Real-Time `0.1x` Prompt Cache Break-Even**: Call `simulate_batch_vs_cache_roi` (`shared_prefix_ratio`, `request_count`, `cache_hit_rate`, `cache_mode`, `output_to_input_ratio`) to compute exact input & blended multipliers, shared-prefix break-even thresholds, and honest `<2s` TTFT vs `24h` Batch SLA verdicts.
 - **Coding Agent Config & Environment Doctor**: Call `diagnose_agent_env` (`config_text`, optional `client`, `region`) to mask `sk-***` tokens, catch `ANTHROPIC_BASE_URL` trailing `/v1`, `OPENAI_BASE_URL` missing `/v1`, dual `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` conflicts, `HTTP_PROXY` hijacks missing `NO_PROXY`, image models in chat configs, retired model IDs, and `/v1/messages` payload traps.
-- **Repo Migration & CI Gate**: Call `scan_codebase_deprecations` (`strict=True`) or add `uses: amdmsz/byesu-mcp@v0.6.0` to `.github/workflows/`.
+- **Repo Migration & CI Gate**: Call `scan_codebase_deprecations` (`strict=True`) or add `uses: amdmsz/byesu-mcp@v0.6.1` to `.github/workflows/`.
 - **Prompt Cache Cost Leaks**: Pass JSON/JSONL/console usage logs to `analyze_cache_trace` to spot `5m` TTL thrashing and stripped `cache_control`.
 - **Multimodal Vision & 4K Batch Planning**: Call `estimate_multimodal_4k_batch` to compare exact Claude 5.5 vs GPT-6.2 vs Gemini 4 vision tile token counts and flat-rate 4K image batch TCO.
 - **High-Availability Routing**: Call `generate_failover_router_config` (`coding_agent_ha`, `deep_reasoning`, `high_throughput`, `dec_2026_migration_shield`) for LiteLLM YAML, Python, and TypeScript TTFT circuit-breaker clients, or `generate_upstream_peering_config` for B2B `New-API` / `One-API` / `LiteLLM` channels.

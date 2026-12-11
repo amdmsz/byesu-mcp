@@ -43,7 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 SERVER_INFO = {"name": "byesu-mcp", "version": SERVER_VERSION}
 PROTOCOL_VERSION = "2024-11-05"
 USER_AGENT = f"byesu-mcp/{SERVER_VERSION} (+https://byesu.com)"

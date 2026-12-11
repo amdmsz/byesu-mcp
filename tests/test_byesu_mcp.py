@@ -16,11 +16,11 @@ class TestByesuMcp(unittest.TestCase):
         byesu_mcp._FEED_CACHE.clear()
 
     def test_initialize_and_manifest_versions(self):
-        self.assertEqual(byesu_mcp.SERVER_VERSION, "0.6.0")
+        self.assertEqual(byesu_mcp.SERVER_VERSION, "0.6.1")
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.6.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.6.1")
         caps = resp["result"]["capabilities"]
         self.assertIn("tools", caps)
         self.assertIn("resources", caps)
@@ -30,14 +30,22 @@ class TestByesuMcp(unittest.TestCase):
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root_dir, "server.json"), "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.6.0")
-        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.6.0")
+        self.assertEqual(srv["version"], "0.6.1")
+        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.6.1")
+        self.assertLessEqual(len(srv["title"]), 100)
         self.assertLessEqual(len(srv["description"]), 100)
+
+        for doc_rel in (
+            "docs/openai-strict-json-schema-fixer.md",
+            "docs/claude-code-anthropic-base-url-doctor.md",
+            "docs/december-2026-llm-deprecation-ci-gate.md",
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(root_dir, doc_rel)), f"Missing {doc_rel}")
 
         with open(os.path.join(root_dir, "pyproject.toml"), "r", encoding="utf-8") as fh:
             pyproject_txt = fh.read()
         self.assertIn('name = "byesu-mcp"', pyproject_txt)
-        self.assertIn('version = "0.6.0"', pyproject_txt)
+        self.assertIn('version = "0.6.1"', pyproject_txt)
         self.assertIn('requires-python = ">=3.9"', pyproject_txt)
         self.assertIn('byesu-mcp = "byesu_mcp:main"', pyproject_txt)
         self.assertIn('py-modules = ["byesu_mcp"]', pyproject_txt)
