@@ -44,14 +44,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           export TARGET_ASSET="mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz"
-          DL_URL=$(python3 -c '
+          DL_URL=$(python3 - <<'PY'
           import json, os, urllib.request
           want = os.environ["TARGET_ASSET"]
+          url = "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.24/" + want
           req = urllib.request.Request(
               "https://api.github.com/repos/modelcontextprotocol/registry/releases?per_page=10",
-              headers={"Authorization": f"Bearer {os.environ[\"GH_TOKEN\"]}", "User-Agent": "byesu-mcp-ci"},
+              headers={"Authorization": "Bearer " + os.environ.get("GH_TOKEN", ""), "User-Agent": "byesu-mcp-ci"},
           )
-          url = f"https://github.com/modelcontextprotocol/registry/releases/download/v1.8.24/{want}"
           try:
               for rel in json.loads(urllib.request.urlopen(req, timeout=15).read().decode()):
                   for a in rel.get("assets", []):
@@ -63,7 +63,8 @@ jobs:
           except Exception:
               pass
           print(url)
-          ')
+          PY
+          )
           echo "Downloading ${DL_URL}"
           curl -fsSL "${DL_URL}" | tar xz mcp-publisher
           ./mcp-publisher validate
