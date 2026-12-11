@@ -2,28 +2,397 @@
 """byesu-mcp: Lightweight, zero-dependency read-only MCP server for byesu.com & docs.byesu.com.
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only.
-Exposes nine read-only developer tools:
-  - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
-  - audit_model_deprecations: scans code/.env/YAML or model IDs for 2026-2027 shutdowns & silent reroutes
-  - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
-  - analyze_cache_trace: diagnoses 5m TTL thrashing, stripped cache_control, prefix mutations & 0.1x cache savings
-  - generate_verification_suite: generates a 5-probe Python/curl LLM API gateway authenticity & protocol verifier
-  - lookup_api_error: fetches code-level troubleshooting guides via Accept: text/markdown
-  - compare_models: fetches side-by-side LLM & gateway comparison guides via Accept: text/markdown
-  - get_client_setup: fetches client integration guides (Claude Code, Cursor, Cline, Dify, n8n, etc.)
-  - get_gateway_overview: fetches byesu.com/llms.txt
+Exposes eleven read-only developer tools, three MCP resources, and three MCP prompts:
+  Tools (11):
+    - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
+    - audit_model_deprecations: scans snippets or model IDs for 2026-2027 shutdowns & silent reroutes
+    - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
+    - generate_verification_suite: generates a 5-probe Python/curl LLM API gateway authenticity & protocol verifier
+    - lookup_api_error: fetches code-level troubleshooting guides via Accept: text/markdown
+    - compare_models: fetches side-by-side LLM & gateway comparison guides via Accept: text/markdown
+    - get_client_setup: fetches client integration guides (Claude Code, Cursor, Cline, Dify, n8n, etc.)
+    - get_gateway_overview: fetches byesu.com/llms.txt
+    - analyze_cache_trace: diagnoses 5m TTL thrashing, stripped cache_control, prefix mutations & 0.1x cache savings
+    - scan_codebase_deprecations: multi-file line-numbered deprecation & parameter-trap auditor with replacement diffs
+    - generate_upstream_peering_config: generates ready-to-paste New-API, One-API & LiteLLM B2B upstream channel configs
+  Resources (3):
+    - byesu://gateway/endpoints
+    - byesu://deprecations/2026
+    - byesu://benchmarks/latest
+  Prompts (3):
+    - audit-repo-deprecations
+    - diagnose-gateway-error
+    - configure-b2b-upstream
 """
 import copy
 from datetime import datetime
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.2.5"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.2.5 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.3.0 (+https://byesu.com)"
+
+DEPRECATIONS_FEED_URL = "https://docs.byesu.com/data/deprecations-2026.json"
+BENCHMARKS_FEED_URL = "https://byesu.com/benchmarks/latest.json"
+DEPRECATION_CLI_ONE_LINER = "curl -fsSL https://docs.byesu.com/setup/check-deprecations.py | python3 - ."
+DUAL_PROTOCOL_DOCTOR_CLI = "curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN"
+
+REGION_ORIGINS = {
+    "global": "https://byesu.com",
+    "cn": "https://byesu.si",
+    "ru": "https://ru.byesu.com",
+}
+
+PEERING_FAMILY_MODELS = {
+    "claude": [
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
+    ],
+    "openai": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+    ],
+    "gemini": [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+    ],
+    "grok_deepseek": [
+        "grok-4.7",
+        "grok-4.6",
+        "grok-4.5",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+    ],
+    "image_4k": [
+        "gpt-image-2",
+        "gpt-image-2.5",
+        "gemini-nano-banana-3-ultra",
+        "gemini-3.0-pro-image-ultra",
+        "gemini-nano-banana-2.1-ultra",
+        "gemini-3.1-flash-image-ultra",
+    ],
+    "glm_kimi": [
+        "glm-5.3",
+        "glm-5.2",
+        "kimi-k3",
+    ],
+}
+
+GLM_MODELS = ["glm-5.3", "glm-5.2"]
+KIMI_MODELS = ["kimi-k3"]
+
+# Verified 15-entry CC BY 4.0 fallback snapshot matching https://docs.byesu.com/data/deprecations-2026.json
+FALLBACK_DEPRECATIONS_FEED = {
+    "schema_version": "2026-12-07",
+    "license": "CC BY 4.0",
+    "source": "https://docs.byesu.com/en/tools/deprecation-checker",
+    "verified_at": "2026-12-07",
+    "entries": [
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-5", "gpt-5-2025-08-07"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2026-12-11",
+            "official_replacement": "gpt-6.2-sol",
+            "byesu_model": "gpt-6.2-sol",
+            "breaking_changes": [
+                "Replace max_tokens with max_completion_tokens (/v1/chat/completions) or max_output_tokens (/v1/responses)",
+                "Remove temperature!=1, top_p, and reasoning.effort='none'|'minimal'",
+                "Input >272,000 tokens triggers full-request 2x input ($4/1M) and 1.5x output ($15/1M) official tier",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["o3", "o3-2025-04-16"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2026-12-11",
+            "official_replacement": "gpt-6.2-sol",
+            "byesu_model": "gpt-6.2-sol",
+            "breaking_changes": [
+                "Allocate >=16,384 max_completion_tokens / max_output_tokens so reasoning tokens do not starve visible output",
+                "Keep agent history compaction <=260K tokens to avoid the 272K full-request pricing step",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-5-pro", "gpt-5-pro-2025-10-06", "o3-pro", "o3-pro-2025-06-10"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2026-12-11",
+            "official_replacement": "gpt-6.2-sol",
+            "byesu_model": "gpt-6.2-sol",
+            "breaking_changes": [
+                "Requires /v1/responses endpoint with reasoning.mode='pro'",
+                "Set HTTP read timeout >=180s or use SSE streaming",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-5-mini", "gpt-5-mini-2025-08-07"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2026-12-11",
+            "official_replacement": "gpt-6.1-terra",
+            "byesu_model": "gpt-6.1-sol",
+            "breaking_changes": [
+                "Use max_completion_tokens or max_output_tokens instead of max_tokens",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-5-nano", "gpt-5-nano-2025-08-07"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2026-12-11",
+            "official_replacement": "gpt-6-luna",
+            "byesu_model": "gpt-6-luna",
+            "breaking_changes": [
+                "Supports low-latency classification and extraction; official list rate $0.10/$0.50 per 1M tokens",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "Anthropic",
+            "legacy_ids": ["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"],
+            "action": "retired_404",
+            "effective_date": "2026-11-30",
+            "official_replacement": "claude-sonnet-5-5",
+            "byesu_model": "claude-sonnet-5-5",
+            "breaking_changes": [
+                "Already returning 404 not_found_error since 2026-11-30",
+                "Check API version 2026-10-21 rules: omit simultaneous temperature + top_p and assistant prefill where unsupported",
+            ],
+            "official_source": "https://docs.anthropic.com/en/docs/about-claude/model-deprecations",
+        },
+        {
+            "vendor": "Google",
+            "legacy_ids": ["gemini-4-argon"],
+            "action": "silent_reroute",
+            "effective_date": "2026-12-15",
+            "official_replacement": "gemini-4-carbon",
+            "byesu_model": "gemini-4-carbon",
+            "breaking_changes": [
+                "Removed from Google AI Studio on 2026-12-15; API requests auto-route to gemini-4-carbon ($4/$20 Google list, higher thinking token spend) or migrate explicitly to gemini-4-neon ($3/$15 Google list) for lower latency",
+                "Scale max_output_tokens (>=32,768) and HTTP read timeouts; prefer thinking_level over legacy thinking_budget",
+            ],
+            "official_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+        },
+        {
+            "vendor": "Google",
+            "legacy_ids": ["gemini-2.5-pro", "gemini-2.5-pro-preview"],
+            "action": "silent_reroute",
+            "effective_date": "2026-12-01",
+            "official_replacement": "gemini-3.8-flash",
+            "byesu_model": "gemini-4-neon",
+            "breaking_changes": [
+                "Returns HTTP 200 without error while silently routing to gemini-3.8-flash (or migrate explicitly to gemini-4-neon / gemini-4-carbon for frontier reasoning)",
+                "Note: gemini-3.8-flash promotional official rate ($0.75/$3.75) rises to $1.50/$7.50 on 2027-01-01",
+            ],
+            "official_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+        },
+        {
+            "vendor": "Google",
+            "legacy_ids": ["gemini-2.5-flash"],
+            "action": "silent_reroute",
+            "effective_date": "2026-12-01",
+            "official_replacement": "gemini-3.5-flash-lite",
+            "byesu_model": "gemini-3.8-flash",
+            "breaking_changes": [
+                "Silently rerouted on Google's backend since 2026-12-01; pin explicit model ID to avoid formatting drift",
+            ],
+            "official_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-image-1.5", "gpt-image-1.5-2025-12-16", "gpt-image-1-mini", "chatgpt-image-latest"],
+            "action": "retired_404",
+            "effective_date": "2026-12-01",
+            "official_replacement": "gpt-image-2.6-sunburst",
+            "byesu_model": "gpt-image-2.6",
+            "breaking_changes": [
+                "Returns 404 model_not_found since 2026-12-01; migrate image generation calls to gpt-image-2.6 or gpt-image-2.5",
+                "Ensure API key or group includes media/image model access on /v1/images/generations",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "xAI",
+            "legacy_ids": ["grok-imagine-image-quality", "grok-build-0.1"],
+            "action": "silent_reroute",
+            "effective_date": "2026-11-19",
+            "official_replacement": "grok-4.7",
+            "byesu_model": "grok-4.7",
+            "breaking_changes": [
+                "grok-build-0.1 reached EOL on 2026-11-19 (migrate coding workflows to grok-4.7 500K context)",
+                "grok-imagine-image-quality auto-routes to grok-imagine-image-2.0 with quality='low'",
+            ],
+            "official_source": "https://docs.x.ai/docs/models",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2027-01-06",
+            "official_replacement": "gpt-realtime-2.1-mini",
+            "byesu_model": None,
+            "breaking_changes": [
+                "Legacy speech synthesis endpoints retire on 2027-01-06",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": [
+                "gpt-4o",
+                "gpt-4o-2024-08-06",
+                "gpt-4o-2024-11-20",
+                "gpt-4o-mini",
+                "gpt-4o-mini-2024-07-18",
+                "gpt-4.1",
+                "gpt-4.1-2025-04-14",
+                "gpt-4.1-mini",
+                "gpt-4.1-mini-2025-04-14",
+            ],
+            "action": "hard_shutdown_404",
+            "effective_date": "2027-01-14",
+            "official_replacement": "gpt-6-luna",
+            "byesu_model": "gpt-6-luna",
+            "breaking_changes": [
+                "Context expands from 128K to 1.05M; verify structured output and prompt formatting before 2027-01-14",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+        {
+            "vendor": "Anthropic",
+            "legacy_ids": ["claude-opus-4-5", "claude-opus-4-5-20251101"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2027-01-22",
+            "official_replacement": "claude-opus-5-5",
+            "byesu_model": "claude-opus-5-5",
+            "breaking_changes": [
+                "Migrate to claude-opus-5-5 prior to 2027-01-22 retirement",
+            ],
+            "official_source": "https://docs.anthropic.com/en/docs/about-claude/model-deprecations",
+        },
+        {
+            "vendor": "OpenAI",
+            "legacy_ids": ["gpt-image-2"],
+            "action": "hard_shutdown_404",
+            "effective_date": "2027-02-10",
+            "official_replacement": "gpt-image-2.6-sunburst",
+            "byesu_model": "gpt-image-2.5",
+            "breaking_changes": [
+                "OpenAI retires first-party gpt-image-2 on 2027-02-10; plan transition to newer image series",
+            ],
+            "official_source": "https://developers.openai.com/api/docs/deprecations",
+        },
+    ],
+}
+
+# Offline fallback snapshot for byesu://benchmarks/latest (CC BY 4.0)
+FALLBACK_BENCHMARKS_FEED = {
+    "week": "2026-11-23 -> 2026-11-29",
+    "method": "https://byesu.com/benchmarks",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "attribution": "byesu (https://byesu.com/benchmarks)",
+    "note": "cached_fallback_snapshot",
+    "models": [
+        {
+            "model": "claude-opus-5-5",
+            "provider": "Anthropic",
+            "kind": "text",
+            "success_rate": 99.99,
+            "ttft_p50_s": 1.93,
+            "ttft_p95_s": 5.32,
+            "output_tokens_per_s": 139.9,
+        },
+        {
+            "model": "claude-sonnet-5-5",
+            "provider": "Anthropic",
+            "kind": "text",
+            "success_rate": 99.97,
+            "ttft_p50_s": 1.90,
+            "ttft_p95_s": 4.97,
+            "output_tokens_per_s": 132.4,
+        },
+        {
+            "model": "claude-haiku-5-5",
+            "provider": "Anthropic",
+            "kind": "text",
+            "success_rate": 99.95,
+            "ttft_p50_s": 0.94,
+            "ttft_p95_s": 2.41,
+            "output_tokens_per_s": 168.2,
+        },
+        {
+            "model": "gpt-6.2-sol",
+            "provider": "OpenAI",
+            "kind": "text",
+            "success_rate": 97.64,
+            "ttft_p50_s": 6.32,
+            "ttft_p95_s": 34.56,
+            "output_tokens_per_s": 46.6,
+        },
+        {
+            "model": "gpt-6.1-sol",
+            "provider": "OpenAI",
+            "kind": "text",
+            "success_rate": 99.73,
+            "ttft_p50_s": 3.58,
+            "ttft_p95_s": 14.21,
+            "output_tokens_per_s": 54.6,
+        },
+        {
+            "model": "deepseek-v4-pro",
+            "provider": "DeepSeek",
+            "kind": "text",
+            "success_rate": 99.90,
+            "ttft_p50_s": 3.16,
+            "ttft_p95_s": 14.50,
+            "output_tokens_per_s": 86.6,
+        },
+        {
+            "model": "gemini-4-argon",
+            "provider": "Google",
+            "kind": "text",
+            "success_rate": 87.61,
+            "ttft_p50_s": 11.06,
+            "ttft_p95_s": 86.59,
+            "output_tokens_per_s": 74.4,
+        },
+        {
+            "model": "grok-4.7",
+            "provider": "xAI",
+            "kind": "text",
+            "success_rate": 95.08,
+            "ttft_p50_s": 3.18,
+            "ttft_p95_s": 113.29,
+            "output_tokens_per_s": 54.0,
+        },
+    ],
+}
+
+_FEED_CACHE = {}
 
 ERROR_CATALOG = [
     ("no-available-channel-error", "no available channel group routing auto media glm kimi"),
@@ -276,13 +645,170 @@ TOOLS = [
             "required": ["trace_text"],
         },
     },
+    {
+        "name": "scan_codebase_deprecations",
+        "description": "Audit multi-file codebases (.env, YAML, JSON, TOML, Python, TS/JS, Go, Shell) or snippets for 2026-2027 retired/rerouted LLM models (Dec 11 GPT-5/o3 shutdown, Dec 15 gemini-4-argon reroute, etc.) and parameter traps (max_tokens on GPT-6/reasoning, speed='fast' on claude-opus-4-8), returning line-numbered findings and replacement diffs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "description": "Optional array of {'path': str, 'content': str} file objects to scan.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative or absolute file path."},
+                            "content": {"type": "string", "description": "UTF-8 file content."},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+                "snippet": {
+                    "type": "string",
+                    "description": "Optional single .env, config.yaml, or source snippet to scan.",
+                },
+                "strict": {
+                    "type": "boolean",
+                    "description": "If true, fails strict status when any retired/rerouted model or parameter trap is detected.",
+                    "default": False,
+                },
+            },
+        },
+    },
+    {
+        "name": "generate_upstream_peering_config",
+        "description": "Generate ready-to-paste B2B upstream channel peering definitions for New-API, One-API, and LiteLLM (native Anthropic Type 14 /v1/messages, OpenAI Type 1 /v1, isolated media/Glm/Kimi token groups, router_settings, and smoke-test curl commands).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["new-api", "one-api", "litellm", "all"],
+                    "default": "all",
+                    "description": "Target downstream gateway platform (default 'all').",
+                },
+                "families": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["claude", "openai", "gemini", "grok_deepseek", "image_4k", "glm_kimi"],
+                    },
+                    "description": "Optional subset of model families to peer (default: all 6 families).",
+                },
+                "region": {
+                    "type": "string",
+                    "enum": ["global", "cn", "ru"],
+                    "default": "global",
+                    "description": "Upstream endpoint region: 'global' (byesu.com), 'cn' (byesu.si), or 'ru' (ru.byesu.com).",
+                },
+            },
+        },
+    },
+]
+
+RESOURCES = [
+    {
+        "uri": "byesu://gateway/endpoints",
+        "name": "Byesu Gateway Endpoints & Token Groups",
+        "description": "Global, CN, and RU OpenAI & Anthropic base URLs, token groups (auto/media/Glm/Kimi), and diagnostic CLI one-liners.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "byesu://deprecations/2026",
+        "name": "2026-2027 Multi-Vendor LLM Deprecation & Reroute Dataset",
+        "description": "Verified CC BY 4.0 OpenAI, Anthropic, Google, and xAI model shutdown and silent backend reroute schedule.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "byesu://benchmarks/latest",
+        "name": "Weekly 46-Model Production TTFT & Uptime Snapshot",
+        "description": "Live/cached weekly real-traffic TTFT p50/p95, success rate, and output tok/s dataset (CC BY 4.0).",
+        "mimeType": "application/json",
+    },
+]
+
+PROMPTS = [
+    {
+        "name": "audit-repo-deprecations",
+        "description": "Scan a repository's .env, YAML/JSON configs, and source files for 2026-2027 model shutdowns, silent reroutes, and parameter traps via scan_codebase_deprecations.",
+        "arguments": [
+            {
+                "name": "target_paths",
+                "description": "Optional comma-separated files or folders to inspect (e.g. '.env,config.yaml,src/').",
+                "required": False,
+            },
+            {
+                "name": "strict",
+                "description": "Set 'true' for CI-grade zero-tolerance audit.",
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "diagnose-gateway-error",
+        "description": "Diagnose an HTTP 4xx/5xx LLM API or gateway error and fetch the matching code-level fix.",
+        "arguments": [
+            {
+                "name": "status_code",
+                "description": "HTTP status code returned by the endpoint (e.g. '400', '401', '404', '429', '529').",
+                "required": True,
+            },
+            {
+                "name": "error_message",
+                "description": "Error message or response body snippet (e.g. 'no available channel', 'invalid_json_schema', 'max_tokens').",
+                "required": True,
+            },
+        ],
+    },
+    {
+        "name": "configure-b2b-upstream",
+        "description": "Generate ready-to-paste upstream peering channel configs for New-API, One-API, or LiteLLM via generate_upstream_peering_config.",
+        "arguments": [
+            {
+                "name": "platform",
+                "description": "Target gateway platform: 'new-api', 'one-api', 'litellm', or 'all'.",
+                "required": False,
+            },
+            {
+                "name": "region",
+                "description": "Optional upstream region: 'global' (byesu.com), 'cn' (byesu.si), or 'ru' (ru.byesu.com).",
+                "required": False,
+            },
+        ],
+    },
 ]
 
 
-def _http_get(url, accept="application/json"):
+def _http_get(url, accept="application/json", timeout=20):
     req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def _get_cached_json_feed(url, fallback, ttl_sec=300, timeout=5):
+    now = time.time()
+    cached = _FEED_CACHE.get(url)
+    if cached and (now - cached[0]) < ttl_sec:
+        return cached[1], "cached_remote"
+    try:
+        raw = _http_get(url, accept="application/json", timeout=timeout)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            _FEED_CACHE[url] = (now, parsed)
+            return parsed, "remote"
+    except Exception:
+        pass
+    if cached:
+        return cached[1], "stale_cache"
+    return copy.deepcopy(fallback), "embedded_fallback"
+
+
+def _get_deprecations_feed():
+    return _get_cached_json_feed(DEPRECATIONS_FEED_URL, FALLBACK_DEPRECATIONS_FEED)
+
+
+def _get_benchmarks_feed():
+    return _get_cached_json_feed(BENCHMARKS_FEED_URL, FALLBACK_BENCHMARKS_FEED)
 
 
 def _lang_prefix(lang):
@@ -535,6 +1061,639 @@ def scan_deprecations(snippet, feed):
         "matched_count": len(matches),
         "matches": matches,
     }
+
+
+_MAX_TOKENS_PARAM_RE = re.compile(r"(?<![A-Za-z0-9_])(?:openai_)?max_tokens(?![A-Za-z0-9_])", re.IGNORECASE)
+_GPT6_OR_REASONING_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:gpt-6(?:\.[0-9]+)?-[a-z0-9-]+|o[134](?:-[a-z0-9-]+)?)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+_OPUS_48_RE = re.compile(r"(?<![A-Za-z0-9_.-])claude-opus-4[-.]8(?![A-Za-z0-9_.-])", re.IGNORECASE)
+_SPEED_FAST_RE = re.compile(r"""(?<![A-Za-z0-9_])["']?speed["']?\s*[:=]\s*["']fast["']""", re.IGNORECASE)
+
+
+def _build_strict_model_matcher(entries):
+    id_to_entry = {}
+    canonical_case = {}
+    for entry in entries:
+        for mid in entry.get("legacy_ids") or []:
+            if isinstance(mid, str) and mid:
+                low = mid.lower()
+                id_to_entry[low] = entry
+                canonical_case[low] = mid
+    sorted_ids = sorted(canonical_case.values(), key=lambda s: (-len(s), s))
+    if not sorted_ids:
+        return None, id_to_entry, canonical_case
+    alternation = "|".join(re.escape(mid) for mid in sorted_ids)
+    pattern = re.compile(r"(?<![A-Za-z0-9_.-])(" + alternation + r")(?![A-Za-z0-9_.-])", re.IGNORECASE)
+    return pattern, id_to_entry, canonical_case
+
+
+def scan_codebase_deprecations(files=None, snippet=None, strict=False, feed=None, feed_source=None):
+    if feed is None:
+        feed, feed_source = _get_deprecations_feed()
+    entries = feed.get("entries") or []
+    model_re, id_to_entry, canonical_case = _build_strict_model_matcher(entries)
+
+    targets = []
+    if isinstance(files, list):
+        for idx, f_obj in enumerate(files):
+            if isinstance(f_obj, dict):
+                fpath = str(f_obj.get("path") or f"file_{idx + 1}")
+                fcontent = str(f_obj.get("content") or "")
+                targets.append({"path": fpath, "content": fcontent})
+    if isinstance(snippet, str) and snippet.strip():
+        targets.append({"path": "<snippet>", "content": snippet})
+
+    findings = []
+    parameter_warnings = []
+    replacement_diffs = []
+
+    for target in targets:
+        fpath = target["path"]
+        text = target["content"]
+        lines = text.splitlines()
+        uses_responses_api = "/v1/responses" in text or "responses.create" in text
+        replacement_param = "max_output_tokens" if uses_responses_api else "max_completion_tokens"
+
+        file_findings = []
+        diff_hunks = []
+
+        for line_no, raw_line in enumerate(lines, start=1):
+            seen_on_line = set()
+            updated_line = raw_line
+            if model_re is not None:
+                for m in model_re.finditer(raw_line):
+                    hit_raw = m.group(1)
+                    low = hit_raw.lower()
+                    canon_id = canonical_case.get(low, hit_raw)
+                    if canon_id in seen_on_line:
+                        continue
+                    seen_on_line.add(canon_id)
+                    entry = id_to_entry[low]
+                    target_model = entry.get("byesu_model") or entry.get("official_replacement")
+                    single_re = re.compile(
+                        r"(?<![A-Za-z0-9_.-])" + re.escape(hit_raw) + r"(?![A-Za-z0-9_.-])",
+                        re.IGNORECASE,
+                    )
+                    if target_model:
+                        updated_line = single_re.sub(target_model, updated_line)
+                    line_suggested = single_re.sub(target_model, raw_line) if target_model else raw_line
+                    file_findings.append(
+                        {
+                            "file": fpath,
+                            "line": line_no,
+                            "model": canon_id,
+                            "vendor": entry.get("vendor"),
+                            "action": entry.get("action"),
+                            "effective_date": entry.get("effective_date"),
+                            "official_replacement": entry.get("official_replacement"),
+                            "byesu_model": entry.get("byesu_model"),
+                            "breaking_changes": entry.get("breaking_changes") or [],
+                            "official_source": entry.get("official_source"),
+                            "original_line": raw_line.strip(),
+                            "suggested_line": line_suggested.strip(),
+                            "diff": f"@@ -{line_no},1 +{line_no},1 @@\n-{raw_line}\n+{line_suggested}",
+                        }
+                    )
+            if updated_line != raw_line:
+                diff_hunks.append(f"@@ -{line_no},1 +{line_no},1 @@\n-{raw_line}\n+{updated_line}")
+
+        findings.extend(file_findings)
+
+        has_openai_migration = any(f.get("vendor") == "OpenAI" for f in file_findings)
+        if has_openai_migration or _GPT6_OR_REASONING_RE.search(text):
+            for line_no, raw_line in enumerate(lines, start=1):
+                m_tok = _MAX_TOKENS_PARAM_RE.search(raw_line)
+                if m_tok:
+                    patched = _MAX_TOKENS_PARAM_RE.sub(replacement_param, raw_line)
+                    parameter_warnings.append(
+                        {
+                            "file": fpath,
+                            "line": line_no,
+                            "trap": "max_tokens_on_gpt6_or_reasoning",
+                            "parameter": m_tok.group(0),
+                            "replacement_parameter": replacement_param,
+                            "message": (
+                                "GPT-6 and OpenAI reasoning models reject max_tokens with HTTP 400; "
+                                "use max_completion_tokens (/v1/chat/completions) or max_output_tokens (/v1/responses)."
+                            ),
+                            "original_line": raw_line.strip(),
+                            "suggested_line": patched.strip(),
+                        }
+                    )
+                    diff_hunks.append(f"@@ -{line_no},1 +{line_no},1 @@\n-{raw_line}\n+{patched}")
+
+        if _OPUS_48_RE.search(text):
+            for line_no, raw_line in enumerate(lines, start=1):
+                if _SPEED_FAST_RE.search(raw_line):
+                    parameter_warnings.append(
+                        {
+                            "file": fpath,
+                            "line": line_no,
+                            "trap": "opus_4_8_speed_fast_removed",
+                            "parameter": 'speed: "fast"',
+                            "replacement_parameter": None,
+                            "message": (
+                                "Anthropic removed speed='fast' on claude-opus-4-8 (Nov 30, 2026); "
+                                "remove the speed parameter or migrate to claude-opus-5-5."
+                            ),
+                            "original_line": raw_line.strip(),
+                        }
+                    )
+
+        if diff_hunks:
+            replacement_diffs.append(
+                {
+                    "file": fpath,
+                    "diff": f"--- a/{fpath}\n+++ b/{fpath}\n" + "\n".join(diff_hunks),
+                }
+            )
+
+    hard_404_count = sum(1 for f in findings if f.get("action") in ("hard_shutdown_404", "retired_404"))
+    reroute_count = sum(1 for f in findings if f.get("action") == "silent_reroute")
+    has_blocking = bool(findings or parameter_warnings)
+    strict_bool = bool(strict)
+    strict_passed = not (strict_bool and has_blocking)
+
+    return {
+        "schema_version": feed.get("schema_version") or feed.get("verified_at") or "2026-12-07",
+        "feed_source": feed_source or "embedded_fallback",
+        "license": feed.get("license", "CC BY 4.0"),
+        "scanned_files": len(targets),
+        "strict": strict_bool,
+        "strict_passed": strict_passed,
+        "exit_code": 0 if strict_passed else 1,
+        "summary": {
+            "total_model_findings": len(findings),
+            "hard_shutdown_or_retired_404": hard_404_count,
+            "silent_reroute": reroute_count,
+            "parameter_warnings": len(parameter_warnings),
+        },
+        "findings": findings,
+        "parameter_warnings": parameter_warnings,
+        "replacement_diffs": replacement_diffs,
+        "cli_one_liner": DEPRECATION_CLI_ONE_LINER,
+        "cli_strict_ci": f"{DEPRECATION_CLI_ONE_LINER} --strict",
+        "web_tool": "https://docs.byesu.com/en/tools/deprecation-checker",
+        "feed_url": DEPRECATIONS_FEED_URL,
+    }
+
+
+def generate_upstream_peering_config(platform="all", families=None, region="global"):
+    plat = (platform or "all").strip().lower()
+    if plat not in ("new-api", "one-api", "litellm", "all"):
+        raise ValueError(f"Invalid platform '{platform}': choose from 'new-api', 'one-api', 'litellm', or 'all'.")
+
+    reg = (region or "global").strip().lower()
+    if reg not in REGION_ORIGINS:
+        raise ValueError(f"Invalid region '{region}': choose from 'global', 'cn', or 'ru'.")
+    origin = REGION_ORIGINS[reg]
+    openai_base = f"{origin}/v1"
+
+    all_family_order = ["claude", "openai", "gemini", "grok_deepseek", "image_4k", "glm_kimi"]
+    if not families:
+        selected = list(all_family_order)
+    else:
+        selected = []
+        for raw_f in families:
+            norm_f = str(raw_f or "").strip().lower()
+            if norm_f == "image":
+                norm_f = "image_4k"
+            if norm_f in PEERING_FAMILY_MODELS and norm_f not in selected:
+                selected.append(norm_f)
+        if not selected:
+            selected = list(all_family_order)
+
+    selected_set = set(selected)
+    claude_models = list(PEERING_FAMILY_MODELS["claude"]) if "claude" in selected_set else []
+    openai_auto_models = []
+    for fam_key in ("openai", "gemini", "grok_deepseek"):
+        if fam_key in selected_set:
+            openai_auto_models.extend(PEERING_FAMILY_MODELS[fam_key])
+    image_models = list(PEERING_FAMILY_MODELS["image_4k"]) if "image_4k" in selected_set else []
+    include_glm_kimi = "glm_kimi" in selected_set
+
+    result = {
+        "platform": plat,
+        "region": reg,
+        "origin": origin,
+        "anthropic_native_base_url": origin,
+        "openai_compatible_base_url": openai_base,
+        "selected_families": selected,
+        "token_group_isolation_notes": {
+            "auto": "Default unified group for Claude 5.5/5.2, GPT-6.2/6.1/6, Gemini 4/3.8, Grok 4.7, and DeepSeek V4 (1x input, 5x output, 0.1x cached reads).",
+            "media": (
+                "Dedicated media (media-gen) group token required for 4K image models: "
+                "gpt-image-2, gpt-image-2.5, gemini-nano-banana-3-ultra, gemini-3.0-pro-image-ultra, "
+                "gemini-nano-banana-2.1-ultra, gemini-3.1-flash-image-ultra ($0.007-$0.009/image flat across 1K/2K/4K)."
+            ),
+            "Glm": "Dedicated Glm group token required for glm-5.3 (and glm-5.2).",
+            "Kimi": "Dedicated Kimi group token required for kimi-k3.",
+        },
+    }
+
+    if plat in ("new-api", "one-api", "all"):
+        channels = []
+        blueprint_lines = [
+            f"# Byesu Upstream Channel Blueprint ({plat.upper()} | region={reg} | origin={origin})",
+            "# Split channels by wire protocol and Byesu token group to prevent protocol loss and 'no available channel' errors.",
+        ]
+        if claude_models:
+            csv_claude = ",".join(claude_models)
+            channels.append(
+                {
+                    "name": "Byesu Anthropic Claude Native",
+                    "type_id": 14,
+                    "channel_type": "Anthropic Claude (Type 14)",
+                    "base_url": origin,
+                    "byesu_token_group": "auto",
+                    "api_key_placeholder": "sk-YOUR_BYESU_AUTO_TOKEN",
+                    "models": claude_models,
+                    "models_csv": csv_claude,
+                    "protocol_notes": (
+                        f"Set Base URL to '{origin}' WITHOUT '/v1' so native /v1/messages, /v1/messages/count_tokens, "
+                        "0.1x cache_control prompt cache reads, and cryptographic thinking.signature blocks pass through intact."
+                    ),
+                }
+            )
+            blueprint_lines.extend(
+                [
+                    "",
+                    "[Channel 1 - Native Anthropic Claude (Type 14)]",
+                    "Channel Type : Anthropic Claude (Type 14)",
+                    f"Base URL     : {origin}   # IMPORTANT: omit /v1",
+                    "Token Group  : auto (sk-YOUR_BYESU_AUTO_TOKEN)",
+                    f"Models       : {csv_claude}",
+                ]
+            )
+
+        if openai_auto_models:
+            csv_auto = ",".join(openai_auto_models)
+            channels.append(
+                {
+                    "name": "Byesu OpenAI / Gemini / Grok / DeepSeek Core",
+                    "type_id": 1,
+                    "channel_type": "OpenAI (Type 1)",
+                    "base_url": openai_base,
+                    "new_api_root_url_note": f"Use '{origin}' if your New-API/One-API build auto-appends '/v1', otherwise '{openai_base}'.",
+                    "byesu_token_group": "auto",
+                    "api_key_placeholder": "sk-YOUR_BYESU_AUTO_TOKEN",
+                    "models": openai_auto_models,
+                    "models_csv": csv_auto,
+                    "protocol_notes": "Supports /v1/responses (GPT-6.2 reasoning), /v1/chat/completions, strict JSON Schema, and 0.1x prefix cache reads.",
+                }
+            )
+            blueprint_lines.extend(
+                [
+                    "",
+                    "[Channel 2 - OpenAI-Compatible Frontier Text (Type 1)]",
+                    "Channel Type : OpenAI (Type 1)",
+                    f"Base URL     : {openai_base}   # (or {origin} if New-API auto-appends /v1)",
+                    "Token Group  : auto (sk-YOUR_BYESU_AUTO_TOKEN)",
+                    f"Models       : {csv_auto}",
+                ]
+            )
+
+        if image_models:
+            csv_img = ",".join(image_models)
+            channels.append(
+                {
+                    "name": "Byesu 4K Image Generation (Isolated media Group)",
+                    "type_id": 1,
+                    "channel_type": "OpenAI (Type 1)",
+                    "base_url": openai_base,
+                    "byesu_token_group": "media",
+                    "api_key_placeholder": "sk-YOUR_BYESU_MEDIA_TOKEN",
+                    "models": image_models,
+                    "models_csv": csv_img,
+                    "protocol_notes": "Requires dedicated media (media-gen) token; flat $0.007-$0.009/image across 1K/2K/4K.",
+                }
+            )
+            blueprint_lines.extend(
+                [
+                    "",
+                    "[Channel 3 - 4K Image Generation (Isolated media Token Group)]",
+                    "Channel Type : OpenAI (Type 1)",
+                    f"Base URL     : {openai_base}",
+                    "Token Group  : media / media-gen (sk-YOUR_BYESU_MEDIA_TOKEN)",
+                    f"Models       : {csv_img}",
+                ]
+            )
+
+        if include_glm_kimi:
+            csv_glm = ",".join(GLM_MODELS)
+            csv_kimi = ",".join(KIMI_MODELS)
+            channels.append(
+                {
+                    "name": "Byesu GLM Dedicated Group",
+                    "type_id": 1,
+                    "channel_type": "OpenAI (Type 1)",
+                    "base_url": openai_base,
+                    "byesu_token_group": "Glm",
+                    "api_key_placeholder": "sk-YOUR_BYESU_GLM_TOKEN",
+                    "models": GLM_MODELS,
+                    "models_csv": csv_glm,
+                    "protocol_notes": "Bind glm-5.3 to a dedicated Glm group token.",
+                }
+            )
+            channels.append(
+                {
+                    "name": "Byesu Kimi Dedicated Group",
+                    "type_id": 1,
+                    "channel_type": "OpenAI (Type 1)",
+                    "base_url": openai_base,
+                    "byesu_token_group": "Kimi",
+                    "api_key_placeholder": "sk-YOUR_BYESU_KIMI_TOKEN",
+                    "models": KIMI_MODELS,
+                    "models_csv": csv_kimi,
+                    "protocol_notes": "Bind kimi-k3 to a dedicated Kimi group token.",
+                }
+            )
+            blueprint_lines.extend(
+                [
+                    "",
+                    "[Channel 4 - GLM Dedicated Group]",
+                    "Channel Type : OpenAI (Type 1)",
+                    f"Base URL     : {openai_base}",
+                    "Token Group  : Glm (sk-YOUR_BYESU_GLM_TOKEN)",
+                    f"Models       : {csv_glm}",
+                    "",
+                    "[Channel 5 - Kimi Dedicated Group]",
+                    "Channel Type : OpenAI (Type 1)",
+                    f"Base URL     : {openai_base}",
+                    "Token Group  : Kimi (sk-YOUR_BYESU_KIMI_TOKEN)",
+                    f"Models       : {csv_kimi}",
+                ]
+            )
+
+        result["new_api_channels"] = channels
+        result["new_api_blueprint"] = "\n".join(blueprint_lines)
+
+    if plat in ("litellm", "all"):
+        yaml_lines = [
+            f"# LiteLLM Upstream Peering Configuration (region={reg} | origin={origin})",
+            '# export BYESU_API_KEY="sk-YOUR_BYESU_AUTO_TOKEN"',
+        ]
+        if image_models:
+            yaml_lines.append('# export BYESU_MEDIA_API_KEY="sk-YOUR_BYESU_MEDIA_TOKEN"')
+        if include_glm_kimi:
+            yaml_lines.append('# export BYESU_GLM_API_KEY="sk-YOUR_BYESU_GLM_TOKEN" BYESU_KIMI_API_KEY="sk-YOUR_BYESU_KIMI_TOKEN"')
+        yaml_lines.extend(["", "model_list:"])
+
+        if claude_models:
+            yaml_lines.append("  # Anthropic Claude Native (/v1/messages, 0.1x cache_control & thinking.signature)")
+            for m in claude_models:
+                yaml_lines.extend(
+                    [
+                        f"  - model_name: {m}",
+                        "    litellm_params:",
+                        f"      model: anthropic/{m}",
+                        f"      api_base: {origin}",
+                        "      api_key: os.environ/BYESU_API_KEY",
+                    ]
+                )
+
+        if openai_auto_models:
+            yaml_lines.append("  # OpenAI / Gemini / Grok / DeepSeek (auto group)")
+            for m in openai_auto_models:
+                yaml_lines.extend(
+                    [
+                        f"  - model_name: {m}",
+                        "    litellm_params:",
+                        f"      model: openai/{m}",
+                        f"      api_base: {openai_base}",
+                        "      api_key: os.environ/BYESU_API_KEY",
+                    ]
+                )
+
+        if image_models:
+            yaml_lines.append("  # 4K Image Generation (dedicated media group token)")
+            for m in image_models:
+                yaml_lines.extend(
+                    [
+                        f"  - model_name: {m}",
+                        "    litellm_params:",
+                        f"      model: openai/{m}",
+                        f"      api_base: {openai_base}",
+                        "      api_key: os.environ/BYESU_MEDIA_API_KEY",
+                    ]
+                )
+
+        if include_glm_kimi:
+            yaml_lines.append("  # Dedicated Glm & Kimi Token Groups")
+            for m in GLM_MODELS:
+                yaml_lines.extend(
+                    [
+                        f"  - model_name: {m}",
+                        "    litellm_params:",
+                        f"      model: openai/{m}",
+                        f"      api_base: {openai_base}",
+                        "      api_key: os.environ/BYESU_GLM_API_KEY",
+                    ]
+                )
+            for m in KIMI_MODELS:
+                yaml_lines.extend(
+                    [
+                        f"  - model_name: {m}",
+                        "    litellm_params:",
+                        f"      model: openai/{m}",
+                        f"      api_base: {openai_base}",
+                        "      api_key: os.environ/BYESU_KIMI_API_KEY",
+                    ]
+                )
+
+        yaml_lines.extend(
+            [
+                "",
+                "router_settings:",
+                "  routing_strategy: simple-shuffle",
+                "  num_retries: 2",
+                "  timeout: 120",
+                "  allowed_fails: 2",
+                "  cooldown_time: 30",
+            ]
+        )
+        result["litellm_config_yaml"] = "\n".join(yaml_lines)
+
+    smoke_lines = [
+        "#!/usr/bin/env bash",
+        f"# Byesu Upstream Peering Smoke Test ({origin})",
+        "set -euo pipefail",
+        'BYESU_API_KEY="${BYESU_API_KEY:-sk-YOUR_BYESU_AUTO_TOKEN}"',
+        "",
+        "# 1) Model catalog check",
+        f'curl -sS --max-time 20 "{openai_base}/models" -H "Authorization: Bearer ${{BYESU_API_KEY}}" | head -c 300',
+        "",
+        "# 2) Native Anthropic /v1/messages probe",
+        f'curl -sS --max-time 60 "{origin}/v1/messages" \\',
+        '  -H "Authorization: Bearer ${BYESU_API_KEY}" \\',
+        '  -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \\',
+        '  -d \'{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"Reply PEERING_MESSAGES_OK"}]}\'',
+        "",
+        "# 3) Native OpenAI /v1/responses probe",
+        f'curl -sS --max-time 60 "{openai_base}/responses" \\',
+        '  -H "Authorization: Bearer ${BYESU_API_KEY}" -H "Content-Type: application/json" \\',
+        '  -d \'{"model":"gpt-6.2-sol","max_output_tokens":128,"input":"Reply PEERING_RESPONSES_OK"}\'',
+    ]
+    if image_models:
+        smoke_lines.extend(
+            [
+                "",
+                "# 4) 4K Image channel probe (requires BYESU_MEDIA_API_KEY from media group)",
+                'if [ -n "${BYESU_MEDIA_API_KEY:-}" ]; then',
+                f'  curl -sS --max-time 90 "{openai_base}/images/generations" \\',
+                '    -H "Authorization: Bearer ${BYESU_MEDIA_API_KEY}" -H "Content-Type: application/json" \\',
+                '    -d \'{"model":"gemini-3.1-flash-image-ultra","prompt":"Isometric gateway server icon","size":"1024x1024"}\'',
+                "fi",
+            ]
+        )
+
+    result["smoke_test_curl"] = "\n".join(smoke_lines)
+    result["wholesale_contact"] = {
+        "docs_url": "https://docs.byesu.com/en/wholesale",
+        "telegram": "@byesu_support_bot",
+        "email": "business@byesu.com",
+        "notes": (
+            "Self-serve pay-as-you-go starts at $1 via Alipay or on-chain USDT (0% platform top-up fee). "
+            "Contact @byesu_support_bot or business@byesu.com for custom B2B group multipliers and dedicated high-RPM concurrency."
+        ),
+    }
+    return result
+
+
+def build_gateway_endpoints_resource():
+    return {
+        "gateway": "byesu",
+        "version": SERVER_INFO["version"],
+        "regions": {
+            "global": {
+                "origin": "https://byesu.com",
+                "anthropic_base_url": "https://byesu.com",
+                "openai_base_url": "https://byesu.com/v1",
+            },
+            "cn": {
+                "origin": "https://byesu.si",
+                "anthropic_base_url": "https://byesu.si",
+                "openai_base_url": "https://byesu.si/v1",
+            },
+            "ru": {
+                "origin": "https://ru.byesu.com",
+                "anthropic_base_url": "https://ru.byesu.com",
+                "openai_base_url": "https://ru.byesu.com/v1",
+            },
+        },
+        "native_protocols": [
+            "POST /v1/messages",
+            "POST /v1/messages/count_tokens",
+            "POST /v1/responses",
+            "POST /v1/chat/completions",
+            "POST /v1/images/generations",
+            "POST /v1/images/edits",
+            "GET /v1/models",
+        ],
+        "token_groups": {
+            "auto": {
+                "families": ["claude", "openai", "gemini", "grok_deepseek"],
+                "billing_formula": "1x input, 5x output, 0.1x cached reads (pay-as-you-go at a fraction of official list rates)",
+            },
+            "media": {
+                "aliases": ["media-gen"],
+                "models": PEERING_FAMILY_MODELS["image_4k"],
+                "billing_formula": "$0.007-$0.009/image flat across 1K, 2K, and 4K",
+            },
+            "Glm": {"models": GLM_MODELS},
+            "Kimi": {"models": KIMI_MODELS},
+        },
+        "diagnostic_cli_one_liners": {
+            "dual_protocol_doctor": DUAL_PROTOCOL_DOCTOR_CLI,
+            "repo_deprecation_scanner": DEPRECATION_CLI_ONE_LINER,
+            "repo_deprecation_scanner_strict_ci": f"{DEPRECATION_CLI_ONE_LINER} --strict",
+            "latency_benchmark_cli": (
+                "uvx --from git+https://github.com/amdmsz/llm-latency llm-latency "
+                "--api responses --base-url https://byesu.com/v1 --model gpt-6.2-sol --detect-fake-stream --compare-baseline"
+            ),
+        },
+        "links": {
+            "docs": "https://docs.byesu.com/en/",
+            "benchmarks": "https://byesu.com/benchmarks",
+            "status": "https://byesu.com/status",
+            "wholesale": "https://docs.byesu.com/en/wholesale",
+            "openapi": "https://byesu.com/openapi.json",
+            "llms_txt": "https://byesu.com/llms.txt",
+        },
+    }
+
+
+def read_resource_uri(uri):
+    if uri == "byesu://gateway/endpoints":
+        data = build_gateway_endpoints_resource()
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(data, ensure_ascii=False, indent=2)}
+    if uri == "byesu://deprecations/2026":
+        feed, _ = _get_deprecations_feed()
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(feed, ensure_ascii=False, indent=2)}
+    if uri == "byesu://benchmarks/latest":
+        bench, _ = _get_benchmarks_feed()
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(bench, ensure_ascii=False, indent=2)}
+    raise ValueError(f"Unknown resource URI: {uri}")
+
+
+def get_prompt_payload(name, arguments=None):
+    args = arguments or {}
+    if name == "audit-repo-deprecations":
+        targets = (args.get("target_paths") or ".env, .env.*, config.yaml, litellm_config.yaml, settings.json, and source files").strip()
+        strict_flag = str(args.get("strict") or "false").lower() in ("true", "1", "yes")
+        text = (
+            f"Audit the current workspace ({targets}) for 2026-2027 retired or silently rerouted LLM model IDs "
+            f"(including the 2026-12-11 OpenAI gpt-5/o3/o3-pro hard 404 shutdown and 2026-12-15 gemini-4-argon reroute) "
+            f"and breaking parameter traps (max_tokens on GPT-6/reasoning models, speed='fast' on claude-opus-4-8).\n\n"
+            f"Steps:\n"
+            f"1. Read candidate config/code files and pass them as `files=[{{'path': ..., 'content': ...}}]` "
+            f"(with `strict={strict_flag}`) to the `scan_codebase_deprecations` MCP tool.\n"
+            f"2. Present every line-numbered finding, breaking parameter warning, and suggested unified diff.\n"
+            f"3. Provide the zero-dependency CI check command: `{DEPRECATION_CLI_ONE_LINER}`."
+        )
+        return {
+            "description": "Audit repository configs and code for 2026-2027 LLM model shutdowns and parameter traps.",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    if name == "diagnose-gateway-error":
+        status_code = str(args.get("status_code") or "").strip() or "unknown"
+        error_message = str(args.get("error_message") or "").strip() or "unspecified error"
+        text = (
+            f"Diagnose the following LLM API / gateway error:\n"
+            f"- HTTP Status Code: `{status_code}`\n"
+            f"- Error Payload / Message: `{error_message}`\n\n"
+            f"Steps:\n"
+            f"1. Call `lookup_api_error` (alias `diagnose_api_error`) with `query=\"{status_code} {error_message}\"` to retrieve the exact troubleshooting runbook.\n"
+            f"2. If the error mentions `model_not_found` or `404`, also run `scan_codebase_deprecations` to check for retired model IDs.\n"
+            f"3. If the error mentions `invalid_json_schema`, validate the schema with `validate_strict_json_schema`; "
+            f"if it mentions `no available channel`, check Byesu token-group routing (`auto` vs `media` vs `Glm` vs `Kimi`) from `byesu://gateway/endpoints`.\n"
+            f"4. Return the root cause and a minimal copy-paste fix."
+        )
+        return {
+            "description": f"Troubleshoot HTTP {status_code} LLM API error.",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    if name == "configure-b2b-upstream":
+        platform = str(args.get("platform") or "all").strip().lower()
+        region = str(args.get("region") or "global").strip().lower()
+        text = (
+            f"Generate a production-ready B2B upstream channel peering configuration for `{platform}` (region: `{region}`).\n\n"
+            f"Steps:\n"
+            f"1. Call `generate_upstream_peering_config` with `platform=\"{platform}\"` and `region=\"{region}\"`.\n"
+            f"2. Ensure Anthropic Claude models use native `/v1/messages` (`Type 14` in New-API/One-API or `anthropic/<model>` in LiteLLM, Base URL WITHOUT `/v1`) "
+            f"so `thinking.signature` and `0.1x` `cache_control` reads are preserved.\n"
+            f"3. Highlight isolated token groups (`media` for 4K image models, `Glm` for `glm-5.3`, `Kimi` for `kimi-k3`) and include the `curl` smoke tests."
+        )
+        return {
+            "description": f"Generate {platform} B2B upstream peering configuration ({region}).",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    raise ValueError(f"Unknown prompt: {name}")
 
 
 def _to_token_int(val):
@@ -952,8 +2111,7 @@ def analyze_cache_trace(trace_text: str):
 
 def call_tool(name, args):
     if name == "get_llm_benchmarks":
-        raw = _http_get("https://byesu.com/benchmarks/latest.json", accept="application/json")
-        data = json.loads(raw)
+        data, _ = _get_benchmarks_feed()
         filt = (args.get("model") or "").strip().lower()
         if filt and isinstance(data, dict):
             models = data.get("models") or data.get("text") or []
@@ -964,13 +2122,31 @@ def call_tool(name, args):
                     ensure_ascii=False,
                     indent=2,
                 )
-        return raw
+        return json.dumps(data, ensure_ascii=False, indent=2)
 
     if name == "audit_model_deprecations":
-        raw = _http_get("https://docs.byesu.com/data/deprecations-2026.json", accept="application/json")
-        feed = json.loads(raw)
+        feed, _ = _get_deprecations_feed()
         snippet = args.get("snippet") or ""
         return json.dumps(scan_deprecations(snippet, feed), ensure_ascii=False, indent=2)
+
+    if name == "scan_codebase_deprecations":
+        feed, feed_source = _get_deprecations_feed()
+        res = scan_codebase_deprecations(
+            files=args.get("files"),
+            snippet=args.get("snippet"),
+            strict=bool(args.get("strict", False)),
+            feed=feed,
+            feed_source=feed_source,
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if name == "generate_upstream_peering_config":
+        res = generate_upstream_peering_config(
+            platform=args.get("platform", "all"),
+            families=args.get("families"),
+            region=args.get("region", "global"),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
 
     if name == "validate_strict_json_schema":
         raw_schema = args.get("schema")
@@ -986,7 +2162,7 @@ def call_tool(name, args):
         runner = (args.get("runner") or "python").strip().lower()
         return build_verification_suite(base_url=base_url, model=model, runner=runner)
 
-    if name == "lookup_api_error":
+    if name in ("lookup_api_error", "diagnose_api_error"):
         query = (args.get("query") or "").strip()
         lang = args.get("lang") or "en"
         slug = match_error_slug(query)
@@ -1047,12 +2223,18 @@ def handle_request(req):
             "id": req_id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {},
+                },
                 "serverInfo": SERVER_INFO,
             },
         }
     if method == "notifications/initialized":
         return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
@@ -1065,6 +2247,22 @@ def handle_request(req):
                 "id": req_id,
                 "result": {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True},
             }
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+    if method == "resources/read":
+        try:
+            content_obj = read_resource_uri(params.get("uri"))
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": [content_obj]}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS}}
+    if method == "prompts/get":
+        try:
+            payload = get_prompt_payload(params.get("name"), params.get("arguments") or {})
+            return {"jsonrpc": "2.0", "id": req_id, "result": payload}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 

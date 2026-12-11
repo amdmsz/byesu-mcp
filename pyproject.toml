@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byesu-mcp"
-version = "0.2.5"
-description = "Zero-dependency read-only MCP server for weekly real-traffic LLM API benchmarks (CC BY 4.0), prompt cache trace analyzer, model deprecation scanner, strict JSON schema fixer, 5-probe API verifier, 34 error guides, and 46 client setups."
+version = "0.3.0"
+description = "Zero-dependency read-only MCP server (11 tools + MCP resources & prompts) for weekly real-traffic LLM API benchmarks (CC BY 4.0), multi-file repo deprecation & parameter-trap auditing, B2B New-API/One-API/LiteLLM upstream peering configs, prompt cache trace analyzer, strict JSON schema fixer, 5-probe API verifier, 34 error guides, and 46 client setups."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
