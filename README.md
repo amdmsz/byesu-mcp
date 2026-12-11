@@ -1,20 +1,21 @@
-# byesu-mcp (`v0.5.0`)
+# byesu-mcp (`v0.6.0`)
 
 [![byesu-mcp MCP server](https://glama.ai/mcp/servers/amdmsz/byesu-mcp/badges/score.svg)](https://glama.ai/mcp/servers/amdmsz/byesu-mcp)
 
 A lightweight, zero-dependency **Triple-Threat** developer package (`io.github.amdmsz/byesu-mcp`) for [byesu.com](https://byesu.com) and [docs.byesu.com](https://docs.byesu.com):
 
-1. **14-Tool Read-Only MCP Server** (`JSON-RPC 2.0` over `stdio`, 3 MCP Resources, 3 MCP Prompts)
-2. **Zero-Dependency Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.5.0` + `--ci-scan` CLI gate)
+1. **15-Tool Read-Only MCP Server** (`JSON-RPC 2.0` over `stdio`, 3 MCP Resources, 3 MCP Prompts)
+2. **Zero-Dependency Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.6.0` + `--ci-scan` CLI gate)
 3. **Installable Universal Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp` for Claude Code, Cursor, Codex, Cline, and Antigravity)
 
 Uses only Python 3.9+'s standard library (`json`, `urllib.request`, `argparse`) — zero external runtime dependencies, no API key required, full PEP 621 `pyproject.toml` console entrypoint (`byesu-mcp`), and embedded CC BY 4.0 fallback snapshots for offline resilience.
 
-## 14 Read-Only Tools Exposed
+## 15 Read-Only Tools Exposed
 
 | Tool | Description | Source / Reference |
 |---|---|---|
-| `diagnose_agent_env` | **New in `v0.5.0`**: Masks `sk-***` secrets and diagnoses `.env`, shell exports, Claude Code `settings.json`, Codex `config.toml`, Cursor/Cline JSON, and `curl` payloads for `ANTHROPIC_BASE_URL` trailing `/v1` (`/v1/v1/messages` 404), `OPENAI_BASE_URL` missing `/v1`, dual `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` conflicts, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` hijacks without `byesu.com` in `NO_PROXY`, pure image models used as chat models, retired/invalid model IDs (`gpt-5`, `o3`, `o3-pro`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3-flash`, `claude-sonnet-4-5`), and `/v1/messages` missing `max_tokens` or deprecated `temperature`/`top_p` — returning region-aware (`global` / `cn` / `ru`) `clean_configs` | `https://docs.byesu.com/setup/doctor-env.py` |
+| `simulate_batch_vs_cache_roi` | **New in `v0.6.0`**: Pure-multiplier ROI & SLA simulator comparing **Async 24h Batch (`0.50x` flat)** vs **Real-Time Sync `0.1x` Prompt Caching** (`anthropic_5m` `1.25x` write, `anthropic_1h` `2.0x` write, `openai_30m` `1.25x` write + `5x` output weight) — returning exact effective input & blended multipliers, shared-prefix break-even thresholds, `<2s` TTFT vs `24h` queue SLA comparison, honest "when Batch wins vs when `0.1x` Cache wins" verdict, and native `/v1/messages` `cache_control` snippets | `https://docs.byesu.com/en/tools/prompt-cache-analyzer` |
+| `diagnose_agent_env` | Masks `sk-***` secrets and diagnoses `.env`, shell exports, Claude Code `settings.json`, Codex `config.toml`, Cursor/Cline JSON, and `curl` payloads for `ANTHROPIC_BASE_URL` trailing `/v1` (`/v1/v1/messages` 404), `OPENAI_BASE_URL` missing `/v1`, dual `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` conflicts, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` hijacks without `byesu.com` in `NO_PROXY`, pure image models used as chat models, retired/invalid model IDs (`gpt-5`, `o3`, `o3-pro`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3-flash`, `claude-sonnet-4-5`), and `/v1/messages` missing `max_tokens` or deprecated `temperature`/`top_p` — returning region-aware (`global` / `cn` / `ru`) `clean_configs` | `https://docs.byesu.com/setup/doctor-env.py` |
 | `get_llm_benchmarks` | Live weekly production TTFT p50/p95, uptime, and output tok/s (CC BY 4.0) | `https://byesu.com/benchmarks/latest.json` |
 | `audit_model_deprecations` | Scans `.env`, LiteLLM YAML, or code snippets for 2026–2027 hard 404 shutdowns & silent reroutes (CC BY 4.0) | `https://docs.byesu.com/data/deprecations-2026.json` |
 | `scan_codebase_deprecations` | Multi-file line-numbered codebase auditor (`files` or `snippet` + `strict`) with strict token-boundary matching (`gpt-5` never false-matches `gpt-5.6-sol` or `gpt-image-2.5`), parameter-trap detection (`max_tokens` on GPT-6/reasoning, `speed: "fast"` on `claude-opus-4-8`), unified replacement diffs, and 1-line CI command | `https://docs.byesu.com/setup/check-deprecations.py` |
@@ -29,7 +30,7 @@ Uses only Python 3.9+'s standard library (`json`, `urllib.request`, `argparse`) 
 | `get_client_setup` | Setup guides for 46 coding IDEs, agents, workflows & SDKs (Cursor, Windsurf, Zed, Trae, Cline, OpenHands, Goose, Neovim, Aider, Dify, n8n, LobeChat, Open WebUI, Vercel AI SDK, LangGraph, LangChain, CrewAI, AutoGen, LlamaIndex, PydanticAI, Claude Code, Codex CLI) | `https://docs.byesu.com/en/clients` |
 | `get_gateway_overview` | Gateway endpoints (`/v1` & `/v1/messages`), model list, and token groups | `https://byesu.com/llms.txt` |
 
-## 1-Line Terminal Environment Doctor & CI Scanner (`v0.5.0`)
+## 1-Line Terminal Environment Doctor & CI Scanner (`v0.6.0`)
 
 Diagnose local coding agent environments (`~/.claude/settings.json`, `~/.codex/config.toml`, `.env`, shell proxy variables, and auth conflicts) without uploading secrets:
 
@@ -49,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: amdmsz/byesu-mcp@v0.5.0
+      - uses: amdmsz/byesu-mcp@v0.6.0
         with:
           path: "."
           strict: "true"
@@ -62,7 +63,7 @@ python3 byesu_mcp.py --ci-scan . --strict
 python3 byesu_mcp.py --ci-scan . --strict --schema-glob "*schema*.json" --json
 ```
 
-## Installable Coding Agent Skill (`v0.5.0`)
+## Installable Coding Agent Skill (`v0.6.0`)
 
 Install the universal `byesu-llm-gateway` skill (`skills/byesu-llm-gateway/SKILL.md`) into Claude Code, Cursor, Codex CLI, Cline, or Antigravity:
 
@@ -70,7 +71,7 @@ Install the universal `byesu-llm-gateway` skill (`skills/byesu-llm-gateway/SKILL
 npx skills add amdmsz/byesu-mcp
 ```
 
-## MCP Resources & Prompts (`v0.5.0`)
+## MCP Resources & Prompts (`v0.6.0`)
 
 ### Resources (`resources/list` & `resources/read`)
 - `byesu://gateway/endpoints` (`application/json`) — Global (`https://byesu.com`), CN (`https://byesu.si`), and RU (`https://ru.byesu.com`) OpenAI & Anthropic base URLs, `auto` / `media` / `Glm` / `Kimi` token groups, and diagnostic CLI one-liners (`doctor-env.py`, `test.sh`, `check-deprecations.py`).
@@ -120,7 +121,7 @@ pipx install git+https://github.com/amdmsz/byesu-mcp
 ## Glama MCP Directory & Online Inspector
 
 Listed on the [Glama MCP Server Directory (`amdmsz/byesu-mcp`)](https://glama.ai/mcp/servers/amdmsz/byesu-mcp), where you can:
-- Browse all 14 exposed read-only tools, 3 resources, and 3 prompts and check the server's quality & security score
+- Browse all 15 exposed read-only tools, 3 resources, and 3 prompts and check the server's quality & security score
 - Test `byesu-mcp` online before installing using the [Glama MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## Run Tests & Build Wheel/Sdist

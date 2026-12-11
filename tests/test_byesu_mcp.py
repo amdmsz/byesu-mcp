@@ -16,11 +16,11 @@ class TestByesuMcp(unittest.TestCase):
         byesu_mcp._FEED_CACHE.clear()
 
     def test_initialize_and_manifest_versions(self):
-        self.assertEqual(byesu_mcp.SERVER_VERSION, "0.5.0")
+        self.assertEqual(byesu_mcp.SERVER_VERSION, "0.6.0")
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.5.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.6.0")
         caps = resp["result"]["capabilities"]
         self.assertIn("tools", caps)
         self.assertIn("resources", caps)
@@ -30,14 +30,14 @@ class TestByesuMcp(unittest.TestCase):
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root_dir, "server.json"), "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.5.0")
-        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.5.0")
+        self.assertEqual(srv["version"], "0.6.0")
+        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.6.0")
         self.assertLessEqual(len(srv["description"]), 100)
 
         with open(os.path.join(root_dir, "pyproject.toml"), "r", encoding="utf-8") as fh:
             pyproject_txt = fh.read()
         self.assertIn('name = "byesu-mcp"', pyproject_txt)
-        self.assertIn('version = "0.5.0"', pyproject_txt)
+        self.assertIn('version = "0.6.0"', pyproject_txt)
         self.assertIn('requires-python = ">=3.9"', pyproject_txt)
         self.assertIn('byesu-mcp = "byesu_mcp:main"', pyproject_txt)
         self.assertIn('py-modules = ["byesu_mcp"]', pyproject_txt)
@@ -50,10 +50,10 @@ class TestByesuMcp(unittest.TestCase):
         self.assertIn("pypa/gh-action-pypi-publish@release/v1", pypi_wf_txt)
         self.assertIn("twine check dist/*", pypi_wf_txt)
 
-    def test_tools_list_exposes_all_14_tools(self):
+    def test_tools_list_exposes_all_15_tools(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in resp["result"]["tools"]]
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 15)
         self.assertEqual(
             names,
             [
@@ -71,6 +71,7 @@ class TestByesuMcp(unittest.TestCase):
                 "estimate_multimodal_4k_batch",
                 "generate_failover_router_config",
                 "diagnose_agent_env",
+                "simulate_batch_vs_cache_roi",
             ],
         )
 
@@ -840,6 +841,78 @@ class TestByesuMcp(unittest.TestCase):
                     )
                     self.assertTrue(rt["healthy"], f"{cfg_key} ({reg}) had unexpected issues: {rt['issues']}")
                     self.assertEqual(rt["issues"], [])
+
+    def test_simulate_batch_vs_cache_roi_zones_breakeven_and_redlines(self):
+        # 1) Default workload (75% prefix, 100 requests, 88% hit rate, anthropic_5m, 0.20 out_ratio)
+        # -> Input beats Batch (0.4361x vs 0.500x, break-even 66.50%), output trade-off zone
+        default_raw = byesu_mcp.call_tool("simulate_batch_vs_cache_roi", {})
+        default_res = json.loads(default_raw)
+        self.assertEqual(default_res["inputs"]["cache_mode"], "anthropic_5m")
+        self.assertAlmostEqual(
+            default_res["multipliers"]["realtime_cache_effective_input_multiplier"], 0.4361, places=3
+        )
+        self.assertEqual(default_res["multipliers"]["async_batch_input_multiplier"], 0.5)
+        self.assertAlmostEqual(
+            default_res["breakeven"]["input_breakeven_shared_prefix_pct"], 66.5, places=1
+        )
+        self.assertTrue(default_res["breakeven"]["realtime_beats_batch_on_input"])
+        self.assertFalse(default_res["breakeven"]["realtime_beats_batch_on_total_blended"])
+        self.assertEqual(
+            default_res["verdict"]["zone"], "realtime_cache_wins_input_output_tradeoff"
+        )
+        self.assertIn("https://byesu.com/v1/messages", default_res["verification_snippets"]["anthropic_messages_curl"])
+        self.assertIn('"type": "ephemeral"', default_res["verification_snippets"]["anthropic_messages_curl"])
+
+        # 2) Zone A: Structured extraction / JSON triage (88% prefix, 250 requests, 94% hit rate, 0.06 out_ratio)
+        # -> Beats Async 24h Batch on BOTH input AND total blended (input + 5x output) while delivering ~1-2s TTFT
+        triage_resp = byesu_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "simulate_batch_vs_cache_roi",
+                    "arguments": {
+                        "shared_prefix_ratio": 0.88,
+                        "request_count": 250,
+                        "cache_hit_rate": 0.94,
+                        "cache_mode": "openai_30m",
+                        "output_to_input_ratio": 0.06,
+                    },
+                },
+            }
+        )
+        triage_res = json.loads(triage_resp["result"]["content"][0]["text"])
+        self.assertEqual(triage_res["inputs"]["cache_mode"], "openai_30m")
+        self.assertTrue(triage_res["breakeven"]["realtime_beats_batch_on_input"])
+        self.assertTrue(triage_res["breakeven"]["realtime_beats_batch_on_total_blended"])
+        self.assertLess(triage_res["multipliers"]["realtime_cache_total_blended_multiplier"], 0.5)
+        self.assertEqual(triage_res["verdict"]["zone"], "realtime_cache_wins_total_and_latency")
+
+        # 3) Zone C: Honest boundary where Async 24h Batch (0.50x) is cheaper (low prefix 30%, 1h 2.0x write, 40 reqs)
+        batch_win_raw = byesu_mcp.call_tool(
+            "simulate_batch_vs_cache_roi",
+            {
+                "shared_prefix_ratio": 30,  # percentage normalization check
+                "request_count": 40,
+                "cache_hit_rate": 65,
+                "cache_mode": "anthropic_1h",
+                "output_to_input_ratio": 0.45,
+            },
+        )
+        batch_win_res = json.loads(batch_win_raw)
+        self.assertAlmostEqual(batch_win_res["inputs"]["shared_prefix_ratio"], 0.30, places=3)
+        self.assertAlmostEqual(batch_win_res["inputs"]["cache_hit_rate"], 0.65, places=3)
+        self.assertFalse(batch_win_res["breakeven"]["realtime_beats_batch_on_input"])
+        self.assertGreater(batch_win_res["multipliers"]["realtime_cache_effective_input_multiplier"], 0.5)
+        self.assertEqual(batch_win_res["verdict"]["zone"], "async_batch_wins_cost")
+        self.assertIn('"ttl": "1h"', batch_win_res["verification_snippets"]["anthropic_messages_curl"])
+
+        # 4) Redline check: zero absolute text-model dollar prices ($/1M, $/token) and zero banned words
+        for payload_txt in (default_raw, json.dumps(triage_res), batch_win_raw):
+            self.assertNotRegex(payload_txt, r"\$\s*\d")
+            for banned in ("100%", "guaranteed", "risk-free", "always cheaper", "never fails", "account pool", "resell"):
+                self.assertNotIn(banned, payload_txt.lower())
 
 
 if __name__ == "__main__":

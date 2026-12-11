@@ -3,8 +3,8 @@
 
 Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only,
 and includes a zero-dependency `--ci-scan` CLI mode for GitHub Actions & pre-deploy checks.
-Exposes fourteen read-only developer tools, three MCP resources, and three MCP prompts:
-  Tools (14):
+Exposes fifteen read-only developer tools, three MCP resources, and three MCP prompts:
+  Tools (15):
     - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
     - audit_model_deprecations: scans snippets or model IDs for 2026-2027 shutdowns & silent reroutes
     - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
@@ -19,6 +19,7 @@ Exposes fourteen read-only developer tools, three MCP resources, and three MCP p
     - estimate_multimodal_4k_batch: exact Claude 5.5 / GPT-6.2 / Gemini 4 vision tile-token math & flat-rate 4K batch TCO
     - generate_failover_router_config: multi-model TTFT circuit-breaker & failover configs (LiteLLM YAML, Python, TypeScript)
     - diagnose_agent_env: masks sk-*** secrets & diagnoses coding agent .env / settings.json / config.toml / curl traps
+    - simulate_batch_vs_cache_roi: compares Async 24h Batch (0.50x) vs Real-Time 0.1x Prompt Cache multipliers, break-even & SLA
   Resources (3):
     - byesu://gateway/endpoints
     - byesu://deprecations/2026
@@ -42,7 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 SERVER_INFO = {"name": "byesu-mcp", "version": SERVER_VERSION}
 PROTOCOL_VERSION = "2024-11-05"
 USER_AGENT = f"byesu-mcp/{SERVER_VERSION} (+https://byesu.com)"
@@ -818,6 +819,41 @@ TOOLS = [
                 },
             },
             "required": ["config_text"],
+        },
+    },
+    {
+        "name": "simulate_batch_vs_cache_roi",
+        "description": "Simulate Async 24h Batch API (0.50x flat) vs Real-Time Sync 0.1x Prompt Caching (1.25x 5m/30m or 2.0x 1h write + 0.1x cached read + 5x output weight): returns exact effective input & blended total multipliers, shared-prefix break-even thresholds, latency SLA comparison (~1-2s streaming TTFT vs up to 24h batch queue), honest verdict on when Batch vs 0.1x Cache wins, and native /v1/messages cache_control snippets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "shared_prefix_ratio": {
+                    "type": "number",
+                    "default": 0.75,
+                    "description": "Fraction of each prompt that is a byte-identical shared static prefix (0.10-0.95, or 10-95 percentage; default 0.75).",
+                },
+                "request_count": {
+                    "type": "integer",
+                    "default": 100,
+                    "description": "Number of requests sharing the static prefix within the active TTL window (5-5000, default 100).",
+                },
+                "cache_hit_rate": {
+                    "type": "number",
+                    "default": 0.88,
+                    "description": "Cache read hit rate across follow-up requests after the initial cold write (0.20-0.98, or 20-98 percentage; default 0.88).",
+                },
+                "cache_mode": {
+                    "type": "string",
+                    "enum": ["anthropic_5m", "anthropic_1h", "openai_30m"],
+                    "default": "anthropic_5m",
+                    "description": "Provider cache mechanics preset: 'anthropic_5m' (1.25x write / 0.1x read), 'anthropic_1h' (2.0x write / 0.1x read), or 'openai_30m' (GPT-5.6+/6.2 30m cache, 1.25x write / 0.1x read).",
+                },
+                "output_to_input_ratio": {
+                    "type": "number",
+                    "default": 0.2,
+                    "description": "Average output-to-input token ratio (0.05-1.0, default 0.2), weighted at 5x input units per output token.",
+                },
+            },
         },
     },
 ]
@@ -3198,6 +3234,252 @@ def diagnose_agent_env(config_text, client="auto", region="global"):
     return _mask_secrets_obj(payload)
 
 
+BATCH_VS_CACHE_MODES = {
+    "anthropic_5m": {
+        "write_multiplier": 1.25,
+        "read_multiplier": 0.10,
+        "ttl_window": "5m sliding",
+        "label": "Anthropic 5m Ephemeral TTL (write 1.25x / read 0.1x)",
+    },
+    "anthropic_1h": {
+        "write_multiplier": 2.00,
+        "read_multiplier": 0.10,
+        "ttl_window": "1h extended",
+        "label": "Anthropic 1h Extended TTL (write 2.0x / read 0.1x)",
+    },
+    "openai_30m": {
+        "write_multiplier": 1.25,
+        "read_multiplier": 0.10,
+        "ttl_window": "30m-1h standard",
+        "label": "OpenAI GPT-5.6+/6.2 30m Prefix Cache (write 1.25x / read 0.1x)",
+    },
+}
+
+_CACHE_MODE_ALIASES = {
+    "anthropic_5m": "anthropic_5m",
+    "5m": "anthropic_5m",
+    "claude_5m": "anthropic_5m",
+    "anthropic_1h": "anthropic_1h",
+    "1h": "anthropic_1h",
+    "claude_1h": "anthropic_1h",
+    "openai_30m": "openai_30m",
+    "30m": "openai_30m",
+    "openai": "openai_30m",
+    "gpt_30m": "openai_30m",
+}
+
+
+def simulate_batch_vs_cache_roi(
+    shared_prefix_ratio: float = 0.75,
+    request_count: int = 100,
+    cache_hit_rate: float = 0.88,
+    cache_mode: str = "anthropic_5m",
+    output_to_input_ratio: float = 0.2,
+) -> dict:
+    """Compare Async 24h Batch (0.50x flat) vs Real-Time Sync 0.1x Prompt Caching using pure relative multipliers."""
+    raw_mode = str(cache_mode or "anthropic_5m").strip().lower()
+    mode_key = _CACHE_MODE_ALIASES.get(raw_mode)
+    if not mode_key:
+        raise ValueError(
+            f"Unsupported cache_mode '{cache_mode}'. Expected one of: anthropic_5m, anthropic_1h, openai_30m."
+        )
+    spec = BATCH_VS_CACHE_MODES[mode_key]
+    w = float(spec["write_multiplier"])
+    r = float(spec["read_multiplier"])
+
+    p_val = float(0.75 if shared_prefix_ratio is None else shared_prefix_ratio)
+    if p_val > 1.0:
+        p_val = p_val / 100.0
+    p = min(0.98, max(0.05, p_val))
+
+    n_val = int(100 if request_count is None else request_count)
+    n = min(100000, max(1, n_val))
+
+    h_val = float(0.88 if cache_hit_rate is None else cache_hit_rate)
+    if h_val > 1.0:
+        h_val = h_val / 100.0
+    h = min(0.99, max(0.0, h_val))
+
+    o_val = float(0.2 if output_to_input_ratio is None else output_to_input_ratio)
+    o = min(5.0, max(0.01, o_val))
+
+    # Request 1 writes cold prefix at w; (n - 1) follow-up requests hit at r (0.10x) with rate h or rewrite at w on miss
+    if n == 1:
+        prefix_unit_mult = w
+    else:
+        prefix_unit_mult = (w + (n - 1) * (h * r + (1.0 - h) * w)) / n
+
+    effective_input_mult = p * prefix_unit_mult + (1.0 - p) * 1.0
+    batch_input_mult = 0.50
+
+    output_weight = 5.0
+    uncached_total_units = 1.0 + output_weight * o
+    batch_total_units = 0.50 * uncached_total_units
+    cache_total_units = effective_input_mult + output_weight * o
+    total_cache_mult = cache_total_units / uncached_total_units
+    batch_total_mult = batch_total_units / uncached_total_units  # 0.500x
+
+    # Exact input break-even shared prefix ratio where effective_input_mult == 0.50:
+    # p * prefix_unit_mult + (1 - p) = 0.50 => p = 0.50 / (1 - prefix_unit_mult)
+    denom = 1.0 - prefix_unit_mult
+    input_be_ratio = None
+    if denom > 1e-6:
+        cand_in_be = 0.50 / denom
+        if 0.0 < cand_in_be <= 0.99:
+            input_be_ratio = cand_in_be
+
+    # Exact total blended (input + 5x output) break-even shared prefix ratio where total_cache_mult == 0.50:
+    # 1 - p * (1 - prefix_unit_mult) + 5*o = 0.50 + 2.5*o => p = (0.50 + 2.5*o) / (1 - prefix_unit_mult)
+    total_be_ratio = None
+    if denom > 1e-6:
+        cand_tot_be = (0.50 + 2.5 * o) / denom
+        if 0.0 < cand_tot_be <= 0.99:
+            total_be_ratio = cand_tot_be
+
+    beats_batch_input = effective_input_mult <= 0.50
+    beats_batch_total = total_cache_mult <= 0.50
+
+    if beats_batch_total:
+        zone = "realtime_cache_wins_total_and_latency"
+        recommended = "realtime_sync_0_1x_cache"
+        be_str = f"{input_be_ratio * 100.0:.1f}%" if input_be_ratio is not None else "threshold"
+        summary = (
+            f"Real-Time Sync 0.1x Prompt Caching wins on BOTH cost and latency: effective input drops to "
+            f"{effective_input_mult:.3f}x (above the {be_str} input break-even) and total blended spend drops to "
+            f"{total_cache_mult:.3f}x (beating Async Batch 0.500x) with ~1-2s streaming TTFT instead of up to 24h queue wait."
+        )
+    elif beats_batch_input:
+        zone = "realtime_cache_wins_input_output_tradeoff"
+        recommended = "realtime_sync_0_1x_cache_for_interactive_or_batch_for_offline_long_output"
+        be_str = f"{input_be_ratio * 100.0:.1f}%" if input_be_ratio is not None else "threshold"
+        summary = (
+            f"Input win with output trade-off: Real-Time Sync 0.1x Cache beats Async Batch on input tokens "
+            f"({effective_input_mult:.3f}x vs 0.500x; input break-even is {be_str} shared prefix) and delivers ~1-2s TTFT. "
+            f"Because Async Batch also discounts 5x-weighted output tokens by 50% (output_to_input_ratio={o:.2f}), "
+            f"total blended multiplier is {total_cache_mult:.3f}x (Sync Cache) vs 0.500x (24h Batch). "
+            f"Choose Sync 0.1x Cache for real-time pipelines or compact JSON outputs (output_to_input_ratio < 0.16); "
+            f"choose Async Batch only for non-urgent overnight generation-heavy jobs."
+        )
+    else:
+        zone = "async_batch_wins_cost"
+        recommended = "async_24h_batch_or_disable_cache_on_low_hit_sync"
+        be_req = (
+            f"shared_prefix_ratio >= {input_be_ratio * 100.0:.1f}%"
+            if input_be_ratio is not None
+            else "higher cache_hit_rate / larger request_count to amortize cold cache writes"
+        )
+        summary = (
+            f"Honest boundary: Async 24h Batch (0.500x flat) is cheaper here. Cold {w:.2f}x cache-write surcharges "
+            f"and uncached input tails keep Real-Time Cache at {effective_input_mult:.3f}x input and "
+            f"{total_cache_mult:.3f}x total blended units (beating Batch on input requires {be_req}). "
+            f"Use Async 24h Batch if 24h offline turnaround is acceptable, or omit cache_control on low-hit sync traffic."
+        )
+
+    cache_ctrl_obj = (
+        '{"type": "ephemeral", "ttl": "1h"}' if mode_key == "anthropic_1h" else '{"type": "ephemeral"}'
+    )
+    curl_snippet = "\n".join(
+        [
+            "curl -sS https://byesu.com/v1/messages \\",
+            '  -H "x-api-key: $BYESU_API_KEY" \\',
+            '  -H "anthropic-version: 2023-06-01" \\',
+            '  -H "content-type: application/json" \\',
+            "  -d '{",
+            '    "model": "claude-sonnet-5-5",',
+            '    "max_tokens": 1024,',
+            '    "system": [{"type": "text", "text": "<STATIC_SHARED_PREFIX_1024_PLUS_TOKENS>", '
+            f'"cache_control": {cache_ctrl_obj}}}],',
+            '    "messages": [{"role": "user", "content": "Evaluate item #1 against the cached rubric."}]',
+            "  }' | jq '.usage | {input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens}'",
+        ]
+    )
+    python_snippet = "\n".join(
+        [
+            "import anthropic, os",
+            '# Omit /v1 so the SDK targets native https://byesu.com/v1/messages directly',
+            'client = anthropic.Anthropic(base_url="https://byesu.com", api_key=os.environ["BYESU_API_KEY"])',
+            f'SHARED_SYSTEM = [{{"type": "text", "text": "<STATIC_SHARED_PREFIX_1024_PLUS_TOKENS>", "cache_control": {cache_ctrl_obj}}}]',
+            "msg = client.messages.create(",
+            '    model="claude-sonnet-5-5",',
+            "    max_tokens=1024,",
+            "    system=SHARED_SYSTEM,",
+            '    messages=[{"role": "user", "content": "Triage item #1 in real time (<2s TTFT)."}],',
+            ")",
+            "print(msg.usage.cache_creation_input_tokens, msg.usage.cache_read_input_tokens)",
+        ]
+    )
+
+    return {
+        "inputs": {
+            "cache_mode": mode_key,
+            "cache_mechanics_label": spec["label"],
+            "shared_prefix_ratio": round(p, 4),
+            "request_count": n,
+            "cache_hit_rate": round(h, 4),
+            "output_to_input_ratio": round(o, 4),
+            "output_token_weight_vs_input": output_weight,
+        },
+        "multipliers": {
+            "uncached_sync_input_multiplier": 1.0,
+            "cache_write_multiplier": w,
+            "cache_read_multiplier": r,
+            "async_batch_input_multiplier": batch_input_mult,
+            "async_batch_total_blended_multiplier": batch_total_mult,
+            "shared_prefix_unit_multiplier": round(prefix_unit_mult, 4),
+            "realtime_cache_effective_input_multiplier": round(effective_input_mult, 4),
+            "realtime_cache_total_blended_multiplier": round(total_cache_mult, 4),
+            "input_savings_vs_uncached_pct": round((1.0 - effective_input_mult) * 100.0, 2),
+            "input_delta_vs_batch_multiplier": round(effective_input_mult - batch_input_mult, 4),
+            "total_delta_vs_batch_multiplier": round(total_cache_mult - batch_total_mult, 4),
+        },
+        "breakeven": {
+            "input_breakeven_shared_prefix_ratio": round(input_be_ratio, 4) if input_be_ratio is not None else None,
+            "input_breakeven_shared_prefix_pct": round(input_be_ratio * 100.0, 2) if input_be_ratio is not None else None,
+            "total_blended_breakeven_shared_prefix_ratio": round(total_be_ratio, 4) if total_be_ratio is not None else None,
+            "total_blended_breakeven_shared_prefix_pct": round(total_be_ratio * 100.0, 2) if total_be_ratio is not None else None,
+            "realtime_beats_batch_on_input": beats_batch_input,
+            "realtime_beats_batch_on_total_blended": beats_batch_total,
+            "max_output_ratio_for_total_cache_win": 0.16,
+        },
+        "latency_sla": {
+            "realtime_sync_cache": {
+                "ttft": "~1-2s streaming TTFT",
+                "completion_mode": "Immediate synchronous streaming",
+                "ttl_behavior": f"Deterministic {spec['ttl_window']} TTL window when requests fire inside window",
+            },
+            "async_24h_batch": {
+                "turnaround_sla": "Up to 24h asynchronous offline batch queue",
+                "ttl_behavior": "No deterministic 5m TTL cache reuse across distributed offline batch workers",
+            },
+        },
+        "verdict": {
+            "zone": zone,
+            "recommended_strategy": recommended,
+            "summary": summary,
+            "when_realtime_0_1x_cache_wins": (
+                "High shared static prefix (>=66.5% at 88% hit rate / 100 requests on 1.25x write), "
+                "interactive or sub-minute pipeline SLAs (<2s TTFT), and structured classification/extraction/triage "
+                "(output_to_input_ratio < 0.16 beats 24h Batch on total blended cost as well as input)."
+            ),
+            "when_async_batch_0_5x_wins": (
+                "Low shared prefix (<66.5%), low follow-up cache hit rate, tiny request counts with 2.0x 1h cache writes, "
+                "or non-urgent overnight generation sweeps with high output_to_input_ratio (>=0.20) where Batch's 50% "
+                "discount on 5x-weighted output tokens outweighs input cache savings."
+            ),
+        },
+        "verification_snippets": {
+            "anthropic_messages_curl": curl_snippet,
+            "anthropic_messages_python": python_snippet,
+        },
+        "interactive_calculator_url": "https://docs.byesu.com/en/tools/prompt-cache-analyzer",
+        "conversion_cta_url": "https://byesu.com/register?utm_source=docs&utm_medium=batch_vs_cache_calc",
+        "pricing_model_note": (
+            "Pure relative multipliers (1x input, 5x output, 0.1x cached read, 1.25x 5m/30m or 2.0x 1h cache write "
+            "vs 0.5x async batch); live pay-as-you-go group multipliers are visible after sign-in at https://byesu.com/pricing."
+        ),
+    }
+
+
 def call_tool(name, args):
     if name == "get_llm_benchmarks":
         data, _ = _get_benchmarks_feed()
@@ -3329,6 +3611,16 @@ def call_tool(name, args):
             config_text=raw_cfg,
             client=args.get("client", "auto"),
             region=args.get("region", "global"),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if name == "simulate_batch_vs_cache_roi":
+        res = simulate_batch_vs_cache_roi(
+            shared_prefix_ratio=args.get("shared_prefix_ratio", 0.75),
+            request_count=args.get("request_count", 100),
+            cache_hit_rate=args.get("cache_hit_rate", 0.88),
+            cache_mode=args.get("cache_mode", "anthropic_5m"),
+            output_to_input_ratio=args.get("output_to_input_ratio", 0.2),
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 

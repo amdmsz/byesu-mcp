@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byesu-mcp"
-version = "0.5.0"
-description = "Zero-dependency read-only MCP server (14 tools + MCP resources & prompts), Composite GitHub Action (--ci-scan), and Coding Agent Skill for weekly real-traffic LLM API benchmarks (CC BY 4.0), coding agent environment diagnostics (diagnose_agent_env), repo deprecation & strict schema CI gating, 4K multimodal vision/image TCO math, multi-model TTFT failover configs, B2B upstream peering, prompt cache analyzer, 34 error guides, and 46 client setups."
+version = "0.6.0"
+description = "Zero-dependency read-only MCP server (15 tools + MCP resources & prompts), Composite GitHub Action (--ci-scan), and Coding Agent Skill for weekly real-traffic LLM API benchmarks (CC BY 4.0), Batch vs 0.1x Prompt Cache ROI simulator (simulate_batch_vs_cache_roi), coding agent environment diagnostics (diagnose_agent_env), repo deprecation & strict schema CI gating, 4K multimodal vision/image TCO math, multi-model TTFT failover configs, B2B upstream peering, prompt cache analyzer, 34 error guides, and 46 client setups."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
