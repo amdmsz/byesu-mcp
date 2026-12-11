@@ -1,7 +1,10 @@
+import io
 import json
 import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,7 +19,7 @@ class TestByesuMcp(unittest.TestCase):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "byesu-mcp")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.3.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "0.4.0")
         caps = resp["result"]["capabilities"]
         self.assertIn("tools", caps)
         self.assertIn("resources", caps)
@@ -26,18 +29,18 @@ class TestByesuMcp(unittest.TestCase):
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root_dir, "server.json"), "r", encoding="utf-8") as fh:
             srv = json.load(fh)
-        self.assertEqual(srv["version"], "0.3.0")
-        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.3.0")
+        self.assertEqual(srv["version"], "0.4.0")
+        self.assertEqual(srv["packages"][0]["identifier"], "ghcr.io/amdmsz/byesu-mcp:0.4.0")
         self.assertLessEqual(len(srv["description"]), 100)
 
         with open(os.path.join(root_dir, "pyproject.toml"), "r", encoding="utf-8") as fh:
             pyproject_txt = fh.read()
-        self.assertIn('version = "0.3.0"', pyproject_txt)
+        self.assertIn('version = "0.4.0"', pyproject_txt)
 
-    def test_tools_list_exposes_all_11_tools(self):
+    def test_tools_list_exposes_all_13_tools(self):
         resp = byesu_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in resp["result"]["tools"]]
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 13)
         self.assertEqual(
             names,
             [
@@ -52,6 +55,8 @@ class TestByesuMcp(unittest.TestCase):
                 "analyze_cache_trace",
                 "scan_codebase_deprecations",
                 "generate_upstream_peering_config",
+                "estimate_multimodal_4k_batch",
+                "generate_failover_router_config",
             ],
         )
 
@@ -501,6 +506,207 @@ class TestByesuMcp(unittest.TestCase):
         self.assertEqual(sub["turns"], 1)
         self.assertEqual(sub["total_input_tokens"], 620)
         self.assertIn("sub_threshold_prefix", [i["code"] for i in sub["detected_issues"]])
+
+    def test_estimate_multimodal_4k_batch_vision_tiles_and_media_tco(self):
+        # 1) Default 2048x2048, 1000 images, 1 turn
+        res = json.loads(byesu_mcp.call_tool("estimate_multimodal_4k_batch", {}))
+        self.assertEqual(res["inputs"]["width"], 2048)
+        self.assertEqual(res["inputs"]["height"], 2048)
+        self.assertEqual(res["inputs"]["image_count"], 1000)
+        self.assertEqual(res["inputs"]["vision_turns"], 1)
+
+        vb = res["vision_input_breakdown"]
+        # Claude 5.5: 2048x2048 -> 1072x1072 (<=1,150,000 px), ceil(1149184/750) = 1533 tokens
+        claude = vb["anthropic_claude_5_5"]
+        self.assertLessEqual(max(claude["scaled_width"], claude["scaled_height"]), 1568)
+        self.assertLessEqual(claude["scaled_width"] * claude["scaled_height"], 1_150_000)
+        self.assertEqual(claude["tokens_per_image"], 1533)
+        self.assertFalse(claude["cache_control_recommended"])
+
+        # GPT-6.2: low=85, high -> 768x768 -> 2x2=4 tiles -> 85 + 170*4 = 765 tokens
+        gpt = vb["openai_gpt_6_2"]
+        self.assertEqual(gpt["tokens_per_image_low_detail"], 85)
+        self.assertEqual(gpt["tiles"], 4)
+        self.assertEqual(gpt["tokens_per_image_high_detail"], 765)
+
+        # Gemini 4: 2048x2048 -> ceil(2048/768)^2 = 9 tiles -> 9 * 258 = 2322 tokens
+        gem = vb["google_gemini_4"]
+        self.assertEqual(gem["tiles"], 9)
+        self.assertEqual(gem["tokens_per_image"], 2322)
+        self.assertEqual(vb["most_token_efficient_high_detail_family"], "gpt_6_2_high")
+
+        # 4K / 8K media batch TCO
+        tco = res["image_generation_4k_batch_tco"]
+        self.assertEqual(tco["endpoint"], "POST https://byesu.com/v1/images/generations")
+        self.assertEqual(tco["required_token_group"], "media")
+        self.assertEqual(tco["official_4k_reference"]["batch_total_low_usd"], 160.0)
+        self.assertEqual(tco["official_4k_reference"]["batch_total_high_usd"], 240.0)
+        by_model = {m["model"]: m for m in tco["byesu_flat_rate_models"]}
+        self.assertEqual(by_model["gemini-3.1-flash-image-ultra"]["batch_total_usd"], 7.0)
+        self.assertEqual(by_model["gemini-nano-banana-2.1-ultra"]["batch_total_usd"], 8.0)
+        self.assertEqual(by_model["gpt-image-2"]["batch_total_usd"], 9.0)
+        self.assertEqual(by_model["gpt-image-2.5"]["batch_total_usd"], 9.0)
+        self.assertEqual(by_model["gemini-3.0-pro-image-ultra"]["batch_total_usd"], 9.0)
+        self.assertEqual(by_model["gemini-nano-banana-3-ultra"]["batch_total_usd"], 10.0)
+        self.assertEqual(by_model["gemini-nano-banana-3-ultra"]["max_resolution"], "8K")
+
+        # 2) Small <=384x384 image across 10 multi-turn vision turns
+        small = json.loads(
+            byesu_mcp.call_tool(
+                "estimate_multimodal_4k_batch",
+                {"width": 320, "height": 240, "image_count": 10, "vision_turns": 10},
+            )
+        )
+        self.assertEqual(small["vision_input_breakdown"]["google_gemini_4"]["tiles"], 1)
+        self.assertEqual(small["vision_input_breakdown"]["google_gemini_4"]["tokens_per_image"], 258)
+        cl_multi = small["vision_input_breakdown"]["anthropic_claude_5_5"]
+        self.assertTrue(cl_multi["cache_control_recommended"])
+        # 1.25 + 9 * 0.1 = 2.15 across 10 turns -> 0.215x per turn (78.5% savings)
+        self.assertAlmostEqual(cl_multi["cache_control_per_turn_multiplier"], 0.215, places=3)
+        self.assertAlmostEqual(cl_multi["cache_control_token_unit_savings_pct"], 78.5, places=1)
+
+    def test_generate_failover_router_config_presets_and_artifacts(self):
+        for preset in ("coding_agent_ha", "deep_reasoning", "high_throughput", "dec_2026_migration_shield"):
+            cfg = json.loads(byesu_mcp.call_tool("generate_failover_router_config", {"preset": preset}))
+            self.assertEqual(cfg["preset"], preset)
+            self.assertEqual(cfg["retryable_http_statuses"], [429, 502, 503, 524, 529])
+            self.assertIn("model_list:", cfg["litellm_yaml"])
+            self.assertIn("router_settings:", cfg["litellm_yaml"])
+            self.assertIn("fallbacks:", cfg["litellm_yaml"])
+            self.assertIn("allowed_fails: 2", cfg["litellm_yaml"])
+            self.assertIn("cooldown_time: 30", cfg["litellm_yaml"])
+            self.assertIn("/v1/messages", cfg["python_client"])
+            self.assertIn("cache_control", cfg["python_client"])
+            self.assertIn("/v1/chat/completions", cfg["python_client"])
+            self.assertIn("AsyncOpenAI", cfg["python_client"])
+            self.assertIn("AbortController", cfg["typescript_fetch"])
+            self.assertIn("TTFT_TIMEOUT_MS", cfg["typescript_fetch"])
+
+        # Custom override + CN mirror
+        custom = json.loads(
+            byesu_mcp.call_tool(
+                "generate_failover_router_config",
+                {
+                    "preset": "coding_agent_ha",
+                    "primary_model": "claude-opus-5-5",
+                    "fallback_models": ["gpt-6.2-sol", "gemini-4-neon"],
+                    "ttft_timeout_ms": 4500,
+                    "max_retries": 3,
+                    "preserve_prompt_cache": True,
+                    "region": "cn",
+                },
+            )
+        )
+        self.assertEqual(custom["origin"], "https://byesu.si")
+        self.assertEqual(custom["primary_model"], "claude-opus-5-5")
+        self.assertEqual(custom["fallback_models"], ["gpt-6.2-sol", "gemini-4-neon"])
+        self.assertIn("api_base: https://byesu.si\n", custom["litellm_yaml"])
+        self.assertIn("api_base: https://byesu.si/v1\n", custom["litellm_yaml"])
+        self.assertIn("num_retries: 3", custom["litellm_yaml"])
+        self.assertIn("const TTFT_TIMEOUT_MS = 4500;", custom["typescript_fetch"])
+
+    def test_ci_scan_cli_directory_mode_annotations_and_schema_glob(self):
+        with patch.object(byesu_mcp, "_http_get", side_effect=OSError("offline")):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # Ignored directories and files must be skipped even if they contain retired model IDs
+                for ignored_dir in ("node_modules", ".git", "venv", "dist"):
+                    os.makedirs(os.path.join(tmpdir, ignored_dir), exist_ok=True)
+                    with open(os.path.join(tmpdir, ignored_dir, "legacy.py"), "w", encoding="utf-8") as fh:
+                        fh.write('MODEL = "gpt-5"\n')
+                with open(os.path.join(tmpdir, "deprecations-2026.json"), "w", encoding="utf-8") as fh:
+                    fh.write('{"legacy_ids": ["gpt-5", "o3-pro"]}\n')
+
+                # Clean repo scan passes --strict with exit code 0
+                os.makedirs(os.path.join(tmpdir, "src"), exist_ok=True)
+                with open(os.path.join(tmpdir, ".env.example"), "w", encoding="utf-8") as fh:
+                    fh.write("PRIMARY_MODEL=claude-sonnet-5-5\nSECONDARY_MODEL=gpt-6.2-sol\n")
+                with open(os.path.join(tmpdir, "src", "clean.ts"), "w", encoding="utf-8") as fh:
+                    fh.write('export const MODEL = "gemini-4-neon";\n')
+
+                clean_out = io.StringIO()
+                with redirect_stdout(clean_out):
+                    rc_clean = byesu_mcp.main(["--ci-scan", tmpdir, "--strict"])
+                self.assertEqual(rc_clean, 0)
+                self.assertIn("PASS", clean_out.getvalue())
+
+                # Add deprecated model, parameter trap, and non-strict JSON schema
+                with open(os.path.join(tmpdir, ".env"), "w", encoding="utf-8") as fh:
+                    fh.write("LEGACY_OPENAI=gpt-5\nLEGACY_GEMINI=gemini-4-argon\n")
+                with open(os.path.join(tmpdir, "src", "trap.py"), "w", encoding="utf-8") as fh:
+                    fh.write('req = {"model": "gpt-6.2-sol", "max_tokens": 1024}\n')
+                with open(os.path.join(tmpdir, "src", "tool.schema.json"), "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}, "tag": {"type": "string"}},
+                            "required": ["name"],
+                        },
+                        fh,
+                    )
+
+                # Non-strict mode returns exit code 0
+                warn_out = io.StringIO()
+                with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+                    with redirect_stdout(warn_out):
+                        rc_warn = byesu_mcp.main(["--ci-scan", tmpdir])
+                self.assertEqual(rc_warn, 0)
+                self.assertIn("::error file=.env,line=1::", warn_out.getvalue())
+                self.assertIn("::warning file=.env,line=2::", warn_out.getvalue())
+
+                # Strict + JSON + schema-glob mode returns exit code 1, valid JSON on stdout, annotations on stderr
+                json_out = io.StringIO()
+                ann_err = io.StringIO()
+                with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+                    with redirect_stdout(json_out), redirect_stderr(ann_err):
+                        rc_strict = byesu_mcp.main(
+                            ["--ci-scan", tmpdir, "--strict", "--json", "--schema-glob", "*schema*.json"]
+                        )
+                self.assertEqual(rc_strict, 1)
+                parsed_report = json.loads(json_out.getvalue())
+                self.assertFalse(parsed_report["strict_passed"])
+                self.assertEqual(parsed_report["summary"]["total_model_findings"], 2)
+                self.assertEqual(parsed_report["summary"]["parameter_warnings"], 1)
+                self.assertEqual(parsed_report["summary"]["schema_issues"], 1)
+                self.assertIn("::error file=src/trap.py,line=1::", ann_err.getvalue())
+                self.assertIn("::error file=src/tool.schema.json,line=1::", ann_err.getvalue())
+
+        # Verify default stdio mode still handles JSON-RPC frames when invoked with no CLI args
+        stdio_in = io.StringIO('{"jsonrpc":"2.0","id":99,"method":"ping"}\n')
+        stdio_out = io.StringIO()
+        with patch.object(sys, "stdin", stdio_in), redirect_stdout(stdio_out):
+            rc_stdio = byesu_mcp.main([])
+        self.assertEqual(rc_stdio, 0)
+        self.assertEqual(json.loads(stdio_out.getvalue())["id"], 99)
+
+    def test_github_action_yml_and_skill_md_manifests(self):
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        action_path = os.path.join(root_dir, "action.yml")
+        self.assertTrue(os.path.isfile(action_path))
+        with open(action_path, "r", encoding="utf-8") as fh:
+            action_txt = fh.read()
+        self.assertIn('name: "LLM Model Deprecation & Strict Schema Gate (byesu)"', action_txt)
+        self.assertIn('icon: "shield"', action_txt)
+        self.assertIn('color: "blue"', action_txt)
+        self.assertIn('using: "composite"', action_txt)
+        self.assertIn('default: "."', action_txt)
+        self.assertIn('default: "true"', action_txt)
+        self.assertIn('default: "false"', action_txt)
+        self.assertIn('python3 "${{ github.action_path }}/byesu_mcp.py" --ci-scan "${{ inputs.path }}"', action_txt)
+
+        skill_path = os.path.join(root_dir, "skills", "byesu-llm-gateway", "SKILL.md")
+        self.assertTrue(os.path.isfile(skill_path))
+        with open(skill_path, "r", encoding="utf-8") as fh:
+            skill_txt = fh.read()
+        self.assertTrue(skill_txt.startswith("---\n"), "SKILL.md must begin with YAML frontmatter")
+        parts = skill_txt.split("---\n", 2)
+        self.assertEqual(len(parts), 3)
+        frontmatter = parts[1]
+        body = parts[2]
+        self.assertIn("name: byesu-llm-gateway\n", frontmatter)
+        self.assertIn("description: Configure, verify, benchmark, and troubleshoot", frontmatter)
+        self.assertIn("npx skills add amdmsz/byesu-mcp", body)
+        for agent_name in ("Claude Code", "Cursor", "Codex", "Cline", "Antigravity"):
+            self.assertIn(agent_name, body)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,44 @@
+name: "LLM Model Deprecation & Strict Schema Gate (byesu)"
+description: "Zero-dependency CI gate for 2026-2027 retired/rerouted LLM model IDs, breaking parameter traps, and strict JSON schemas."
+author: "byesu"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Repository directory or file path to audit."
+    required: false
+    default: "."
+  strict:
+    description: "Fail the CI step (exit code 1) when retired/rerouted models, parameter traps, or strict schema errors are found."
+    required: false
+    default: "true"
+  json:
+    description: "Emit machine-readable JSON audit report on stdout."
+    required: false
+    default: "false"
+  schema-glob:
+    description: "Optional glob pattern (e.g. '*schema*.json') to validate OpenAI/Claude strict JSON schemas."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run zero-dependency LLM deprecation & strict schema audit
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=()
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ "${{ inputs.json }}" = "true" ]; then
+          ARGS+=(--json)
+        fi
+        if [ -n "${{ inputs.schema-glob }}" ]; then
+          ARGS+=(--schema-glob "${{ inputs.schema-glob }}")
+        fi
+        python3 "${{ github.action_path }}/byesu_mcp.py" --ci-scan "${{ inputs.path }}" "${ARGS[@]}"

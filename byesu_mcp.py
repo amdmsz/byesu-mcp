@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""byesu-mcp: Lightweight, zero-dependency read-only MCP server for byesu.com & docs.byesu.com.
+"""byesu-mcp: Lightweight, zero-dependency read-only MCP server & CI auditor for byesu.com & docs.byesu.com.
 
-Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only.
-Exposes eleven read-only developer tools, three MCP resources, and three MCP prompts:
-  Tools (11):
+Speaks Model Context Protocol (JSON-RPC 2.0 over stdio) using Python's standard library only,
+and includes a zero-dependency `--ci-scan` CLI mode for GitHub Actions & pre-deploy checks.
+Exposes thirteen read-only developer tools, three MCP resources, and three MCP prompts:
+  Tools (13):
     - get_llm_benchmarks: live weekly production TTFT p50/p95, uptime & output speed (CC BY 4.0)
     - audit_model_deprecations: scans snippets or model IDs for 2026-2027 shutdowns & silent reroutes
     - validate_strict_json_schema: validates & auto-patches OpenAI/Claude strict JSON schemas (400 invalid_json_schema)
@@ -15,6 +16,8 @@ Exposes eleven read-only developer tools, three MCP resources, and three MCP pro
     - analyze_cache_trace: diagnoses 5m TTL thrashing, stripped cache_control, prefix mutations & 0.1x cache savings
     - scan_codebase_deprecations: multi-file line-numbered deprecation & parameter-trap auditor with replacement diffs
     - generate_upstream_peering_config: generates ready-to-paste New-API, One-API & LiteLLM B2B upstream channel configs
+    - estimate_multimodal_4k_batch: exact Claude 5.5 / GPT-6.2 / Gemini 4 vision tile-token math & flat-rate 4K batch TCO
+    - generate_failover_router_config: multi-model TTFT circuit-breaker & failover configs (LiteLLM YAML, Python, TypeScript)
   Resources (3):
     - byesu://gateway/endpoints
     - byesu://deprecations/2026
@@ -24,18 +27,22 @@ Exposes eleven read-only developer tools, three MCP resources, and three MCP pro
     - diagnose-gateway-error
     - configure-b2b-upstream
 """
+import argparse
 import copy
 from datetime import datetime
+import fnmatch
 import json
+import math
+import os
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
 
-SERVER_INFO = {"name": "byesu-mcp", "version": "0.3.0"}
+SERVER_INFO = {"name": "byesu-mcp", "version": "0.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
-USER_AGENT = "byesu-mcp/0.3.0 (+https://byesu.com)"
+USER_AGENT = "byesu-mcp/0.4.0 (+https://byesu.com)"
 
 DEPRECATIONS_FEED_URL = "https://docs.byesu.com/data/deprecations-2026.json"
 BENCHMARKS_FEED_URL = "https://byesu.com/benchmarks/latest.json"
@@ -700,6 +707,85 @@ TOOLS = [
                     "enum": ["global", "cn", "ru"],
                     "default": "global",
                     "description": "Upstream endpoint region: 'global' (byesu.com), 'cn' (byesu.si), or 'ru' (ru.byesu.com).",
+                },
+            },
+        },
+    },
+    {
+        "name": "estimate_multimodal_4k_batch",
+        "description": "Compute exact Vision Input Tile & Token Breakdown across Claude 5.5 (1568px / 1.15MP scaling & 0.1x multi-turn cache_control), GPT-6.2 (low vs high 512px tiles), and Gemini 4 (384px / 768px 258-token crops), plus 4K/8K flat-rate batch image generation TCO ($0.007-$0.010/img on media group vs $0.16-$0.24/img official 4K tiers).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "width": {
+                    "type": "integer",
+                    "default": 2048,
+                    "description": "Image width in pixels (default 2048).",
+                },
+                "height": {
+                    "type": "integer",
+                    "default": 2048,
+                    "description": "Image height in pixels (default 2048).",
+                },
+                "image_count": {
+                    "type": "integer",
+                    "default": 1000,
+                    "description": "Batch image count for vision token totals and 4K generation TCO (default 1000).",
+                },
+                "vision_turns": {
+                    "type": "integer",
+                    "default": 1,
+                    "description": "Number of conversation turns referencing the image(s) to simulate 0.1x cached vision reads on turns 2..N (default 1).",
+                },
+            },
+        },
+    },
+    {
+        "name": "generate_failover_router_config",
+        "description": "Generate production multi-model failover & TTFT circuit-breaker artifacts in LiteLLM YAML, zero-dep Python (native /v1/messages preserving 0.1x cache_control -> /v1/chat/completions fallback), and TypeScript fetch (AbortController TTFT deadline + jittered backoff).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {
+                    "type": "string",
+                    "enum": [
+                        "coding_agent_ha",
+                        "deep_reasoning",
+                        "high_throughput",
+                        "dec_2026_migration_shield",
+                    ],
+                    "default": "coding_agent_ha",
+                    "description": "Routing preset profile (default 'coding_agent_ha').",
+                },
+                "primary_model": {
+                    "type": "string",
+                    "description": "Optional primary model ID override.",
+                },
+                "fallback_models": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional ordered fallback model ID list override.",
+                },
+                "ttft_timeout_ms": {
+                    "type": "integer",
+                    "default": 6000,
+                    "description": "First-token / response-header circuit-breaker timeout in milliseconds (default 6000).",
+                },
+                "max_retries": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Max per-model retries on HTTP 429/502/503/524/529 or timeout before advancing fallback chain (default 2).",
+                },
+                "preserve_prompt_cache": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Route Claude models over native /v1/messages with cache_control (0.1x cache reads) before failing over to /v1/chat/completions (default true).",
+                },
+                "region": {
+                    "type": "string",
+                    "enum": ["global", "cn", "ru"],
+                    "default": "global",
+                    "description": "Gateway region: 'global' (byesu.com), 'cn' (byesu.si), or 'ru' (ru.byesu.com).",
                 },
             },
         },
@@ -1562,6 +1648,489 @@ def generate_upstream_peering_config(platform="all", families=None, region="glob
     return result
 
 
+MULTIMODAL_MEDIA_MODELS = [
+    {
+        "model": "gemini-3.1-flash-image-ultra",
+        "provider": "Google",
+        "flat_rate_per_image_usd": 0.007,
+        "max_resolution": "4K",
+    },
+    {
+        "model": "gemini-nano-banana-2.1-ultra",
+        "provider": "Google",
+        "flat_rate_per_image_usd": 0.008,
+        "max_resolution": "4K",
+    },
+    {
+        "model": "gpt-image-2",
+        "provider": "OpenAI",
+        "flat_rate_per_image_usd": 0.009,
+        "max_resolution": "4K",
+    },
+    {
+        "model": "gpt-image-2.5",
+        "provider": "OpenAI",
+        "flat_rate_per_image_usd": 0.009,
+        "max_resolution": "4K",
+    },
+    {
+        "model": "gemini-3.0-pro-image-ultra",
+        "provider": "Google",
+        "flat_rate_per_image_usd": 0.009,
+        "max_resolution": "4K",
+    },
+    {
+        "model": "gemini-nano-banana-3-ultra",
+        "provider": "Google",
+        "flat_rate_per_image_usd": 0.010,
+        "max_resolution": "8K",
+    },
+]
+
+FAILOVER_PRESETS = {
+    "coding_agent_ha": {
+        "primary_model": "claude-sonnet-5-5",
+        "fallback_models": ["claude-opus-5-5", "gpt-6.2-sol", "deepseek-v4-pro"],
+        "summary": "High-availability coding agent chain preserving native /v1/messages 0.1x cache_control on Claude turns with automatic OpenAI /v1/chat/completions failover.",
+    },
+    "deep_reasoning": {
+        "primary_model": "claude-opus-5-5",
+        "fallback_models": ["gpt-6.2-sol", "gemini-4-carbon", "deepseek-v4-pro"],
+        "summary": "Frontier architecture, formal verification, and complex debugging chain across Anthropic, OpenAI, Google, and DeepSeek.",
+    },
+    "high_throughput": {
+        "primary_model": "claude-haiku-5-5",
+        "fallback_models": ["gemini-3.8-flash", "gpt-6-luna", "deepseek-v4.1-flash"],
+        "summary": "Low-TTFT, high-concurrency subagent routing, structured extraction, and classification chain.",
+    },
+    "dec_2026_migration_shield": {
+        "primary_model": "gpt-6.2-sol",
+        "fallback_models": ["gpt-6.1-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+        "summary": "Resilience shield for workloads migrating off retired Dec 11 gpt-5/o3 and Dec 15 rerouted gemini-4-argon models.",
+    },
+}
+
+
+def estimate_multimodal_4k_batch(width=2048, height=2048, image_count=1000, vision_turns=1):
+    w = int(width if width is not None else 2048)
+    h = int(height if height is not None else 2048)
+    count = int(image_count if image_count is not None else 1000)
+    turns = int(vision_turns if vision_turns is not None else 1)
+    if w < 1 or h < 1:
+        raise ValueError("width and height must be positive integers (>= 1).")
+    if count < 1:
+        raise ValueError("image_count must be a positive integer (>= 1).")
+    if turns < 1:
+        raise ValueError("vision_turns must be a positive integer (>= 1).")
+
+    # 1) Anthropic Claude 5.5 (claude-opus-5-5 / claude-sonnet-5-5 / claude-haiku-5-5)
+    # Proportional downscale if longest edge > 1568 px or total pixels > 1,150,000
+    claude_edge_scale = 1568.0 / max(w, h) if max(w, h) > 1568 else 1.0
+    claude_area_scale = math.sqrt(1_150_000.0 / (w * h)) if (w * h) > 1_150_000 else 1.0
+    claude_scale = min(1.0, claude_edge_scale, claude_area_scale)
+    claude_w = max(1, int(math.floor(w * claude_scale + 1e-9)))
+    claude_h = max(1, int(math.floor(h * claude_scale + 1e-9)))
+    while claude_w * claude_h > 1_150_000 and max(claude_w, claude_h) > 1:
+        if claude_w >= claude_h and claude_w > 1:
+            claude_w -= 1
+        elif claude_h > 1:
+            claude_h -= 1
+    claude_tokens_per_img = int(math.ceil((claude_w * claude_h) / 750.0))
+    claude_single_turn_batch = claude_tokens_per_img * count
+    claude_uncached_units = round(claude_single_turn_batch * float(turns), 2)
+    claude_cache_mult_total = 1.25 + (turns - 1) * 0.1
+    claude_cached_units = round(claude_single_turn_batch * claude_cache_mult_total, 2)
+    claude_eff_per_turn_mult = round(claude_cache_mult_total / turns, 4)
+    claude_savings_pct = round(max(0.0, (1.0 - (claude_cache_mult_total / turns)) * 100.0), 2)
+
+    # 2) OpenAI GPT-6.2 (gpt-6.2-sol / gpt-6.2-astra)
+    # detail="low" -> 85 tokens; detail="high" -> bound inside 2048x2048, scale shortest side to 768px (if >768), 512x512 tiles
+    gpt_bound_scale = 2048.0 / max(w, h) if max(w, h) > 2048 else 1.0
+    gpt_bw = w * gpt_bound_scale
+    gpt_bh = h * gpt_bound_scale
+    gpt_short_scale = 768.0 / min(gpt_bw, gpt_bh) if min(gpt_bw, gpt_bh) > 768.0 else 1.0
+    gpt_w = max(1, int(math.floor(gpt_bw * gpt_short_scale + 1e-9)))
+    gpt_h = max(1, int(math.floor(gpt_bh * gpt_short_scale + 1e-9)))
+    gpt_tiles_x = int(math.ceil(gpt_w / 512.0))
+    gpt_tiles_y = int(math.ceil(gpt_h / 512.0))
+    gpt_tiles = gpt_tiles_x * gpt_tiles_y
+    gpt_low_tokens = 85
+    gpt_high_tokens = 85 + 170 * gpt_tiles
+    gpt_high_single_turn_batch = gpt_high_tokens * count
+    gpt_uncached_units = round(gpt_high_single_turn_batch * float(turns), 2)
+    gpt_auto_cache_mult_total = 1.0 + (turns - 1) * 0.1
+    gpt_cached_units = round(gpt_high_single_turn_batch * gpt_auto_cache_mult_total, 2)
+
+    # 3) Google Gemini 4 (gemini-4-carbon / gemini-4-neon)
+    # <= 384x384 -> 1 tile (258 tokens); larger -> ceil(w / 768) * ceil(h / 768) crops at 258 tokens/tile
+    if w <= 384 and h <= 384:
+        gem_tiles_x, gem_tiles_y, gem_tiles = 1, 1, 1
+    else:
+        gem_tiles_x = int(math.ceil(w / 768.0))
+        gem_tiles_y = int(math.ceil(h / 768.0))
+        gem_tiles = gem_tiles_x * gem_tiles_y
+    gem_tokens_per_img = 258 * gem_tiles
+    gem_single_turn_batch = gem_tokens_per_img * count
+    gem_uncached_units = round(gem_single_turn_batch * float(turns), 2)
+    gem_cache_mult_total = 1.0 + (turns - 1) * 0.1
+    gem_cached_units = round(gem_single_turn_batch * gem_cache_mult_total, 2)
+
+    # 4) 4K / 8K Batch Image Generation Flat-Rate TCO (Byesu media group vs official 4K list pricing $0.16-$0.24/img)
+    official_4k_low_per_img = 0.16
+    official_4k_high_per_img = 0.24
+    official_batch_low_usd = round(count * official_4k_low_per_img, 2)
+    official_batch_high_usd = round(count * official_4k_high_per_img, 2)
+
+    media_tco_rows = []
+    for item in MULTIMODAL_MEDIA_MODELS:
+        rate = item["flat_rate_per_image_usd"]
+        batch_usd = round(count * rate, 2)
+        save_low_pct = round((1.0 - (rate / official_4k_low_per_img)) * 100.0, 1)
+        save_high_pct = round((1.0 - (rate / official_4k_high_per_img)) * 100.0, 1)
+        media_tco_rows.append(
+            {
+                "model": item["model"],
+                "provider": item["provider"],
+                "max_resolution": item["max_resolution"],
+                "flat_rate_per_image_usd": rate,
+                "batch_total_usd": batch_usd,
+                "savings_vs_official_4k_low_usd": round(official_batch_low_usd - batch_usd, 2),
+                "savings_vs_official_4k_high_usd": round(official_batch_high_usd - batch_usd, 2),
+                "savings_vs_official_4k_pct_range": f"{save_low_pct}%-{save_high_pct}%",
+            }
+        )
+
+    lowest_vision = min(
+        [
+            ("claude_5_5", claude_tokens_per_img),
+            ("gpt_6_2_high", gpt_high_tokens),
+            ("gemini_4", gem_tokens_per_img),
+        ],
+        key=lambda pair: pair[1],
+    )
+
+    return {
+        "inputs": {
+            "width": w,
+            "height": h,
+            "megapixels": round((w * h) / 1_000_000.0, 3),
+            "image_count": count,
+            "vision_turns": turns,
+        },
+        "vision_input_breakdown": {
+            "anthropic_claude_5_5": {
+                "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+                "scaled_width": claude_w,
+                "scaled_height": claude_h,
+                "scale_factor": round(claude_scale, 4),
+                "formula": "ceil((scaled_w * scaled_h) / 750) after proportional downscale to <=1568px longest edge and <=1,150,000 total pixels",
+                "tokens_per_image": claude_tokens_per_img,
+                "batch_tokens_single_turn": claude_single_turn_batch,
+                "uncached_total_token_units": claude_uncached_units,
+                "cache_control_total_token_units": claude_cached_units,
+                "cache_control_per_turn_multiplier": claude_eff_per_turn_mult,
+                "cache_control_recommended": turns >= 2,
+                "cache_control_token_unit_savings_pct": claude_savings_pct,
+                "billing_note": "Relative token units only (1x uncached input, 1.25x 5m cache_control write, 0.1x cache_control read on turns 2..N).",
+            },
+            "openai_gpt_6_2": {
+                "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+                "scaled_width": gpt_w,
+                "scaled_height": gpt_h,
+                "tiles_x": gpt_tiles_x,
+                "tiles_y": gpt_tiles_y,
+                "tiles": gpt_tiles,
+                "formula": "detail='low': 85 tokens; detail='high': bound within 2048x2048, scale shortest side to 768px, 85 + 170 * ceil(w/512) * ceil(h/512)",
+                "tokens_per_image_low_detail": gpt_low_tokens,
+                "tokens_per_image_high_detail": gpt_high_tokens,
+                "batch_tokens_single_turn_low_detail": gpt_low_tokens * count,
+                "batch_tokens_single_turn_high_detail": gpt_high_single_turn_batch,
+                "uncached_total_token_units_high_detail": gpt_uncached_units,
+                "auto_cached_total_token_units_high_detail": gpt_cached_units,
+                "auto_cached_per_turn_multiplier": round(gpt_auto_cache_mult_total / turns, 4),
+            },
+            "google_gemini_4": {
+                "models": ["gemini-4-carbon", "gemini-4-neon"],
+                "tiles_x": gem_tiles_x,
+                "tiles_y": gem_tiles_y,
+                "tiles": gem_tiles,
+                "formula": "<=384x384: 258 tokens (1 tile); larger: ceil(width/768) * ceil(height/768) crops * 258 tokens/tile",
+                "tokens_per_image": gem_tokens_per_img,
+                "batch_tokens_single_turn": gem_single_turn_batch,
+                "uncached_total_token_units": gem_uncached_units,
+                "cached_total_token_units": gem_cached_units,
+                "cached_per_turn_multiplier": round(gem_cache_mult_total / turns, 4),
+            },
+            "most_token_efficient_high_detail_family": lowest_vision[0],
+        },
+        "image_generation_4k_batch_tco": {
+            "image_count": count,
+            "endpoint": "POST https://byesu.com/v1/images/generations",
+            "required_token_group": "media",
+            "token_group_aliases": ["media", "media-gen"],
+            "token_group_reminder": (
+                "Create a dedicated token in the 'media' (media-gen) group for /v1/images/generations and /v1/images/edits; "
+                "calling image models with a default 'auto' text token returns 'no available channel'. Failed generations are not billed."
+            ),
+            "official_4k_reference": {
+                "per_image_usd_range": "$0.16-$0.24",
+                "batch_total_low_usd": official_batch_low_usd,
+                "batch_total_high_usd": official_batch_high_usd,
+                "attribution": "First-party resolution-tiered 4K image API list pricing benchmark ($0.16-$0.24/image).",
+            },
+            "byesu_flat_rate_models": media_tco_rows,
+        },
+        "web_calculator": "https://docs.byesu.com/en/tools/image-cost-calculator",
+    }
+
+
+def generate_failover_router_config(
+    preset="coding_agent_ha",
+    primary_model=None,
+    fallback_models=None,
+    ttft_timeout_ms=6000,
+    max_retries=2,
+    preserve_prompt_cache=True,
+    region="global",
+):
+    preset_key = (preset or "coding_agent_ha").strip().lower()
+    if preset_key not in FAILOVER_PRESETS:
+        raise ValueError(
+            f"Invalid preset '{preset}': choose from {', '.join(sorted(FAILOVER_PRESETS.keys()))}."
+        )
+    reg = (region or "global").strip().lower()
+    if reg not in REGION_ORIGINS:
+        raise ValueError(f"Invalid region '{region}': choose from 'global', 'cn', or 'ru'.")
+
+    ttft_ms = int(ttft_timeout_ms if ttft_timeout_ms is not None else 6000)
+    retries = int(max_retries if max_retries is not None else 2)
+    if ttft_ms < 250:
+        raise ValueError("ttft_timeout_ms must be >= 250 ms.")
+    if retries < 0:
+        raise ValueError("max_retries must be >= 0.")
+    keep_cache = bool(True if preserve_prompt_cache is None else preserve_prompt_cache)
+
+    spec = FAILOVER_PRESETS[preset_key]
+    primary = (primary_model or "").strip() or spec["primary_model"]
+    if isinstance(fallback_models, list) and any(str(m or "").strip() for m in fallback_models):
+        raw_fallbacks = [str(m).strip() for m in fallback_models if str(m or "").strip()]
+    else:
+        raw_fallbacks = list(spec["fallback_models"])
+
+    fallbacks = []
+    for candidate in raw_fallbacks:
+        if candidate != primary and candidate not in fallbacks:
+            fallbacks.append(candidate)
+    if not fallbacks:
+        default_backup = "gpt-6.2-sol" if primary != "gpt-6.2-sol" else "claude-sonnet-5-5"
+        fallbacks.append(default_backup)
+
+    chain = [primary] + fallbacks
+    origin = REGION_ORIGINS[reg]
+    openai_base = f"{origin}/v1"
+    ttft_sec = round(ttft_ms / 1000.0, 2)
+    retryable_statuses = [429, 502, 503, 524, 529]
+
+    # 1) LiteLLM YAML (model_list + router_settings with fallbacks, allowed_fails, cooldown_time)
+    yaml_lines = [
+        f"# LiteLLM Multi-Model Failover & TTFT Circuit-Breaker ({preset_key} | region={reg})",
+        f"# Primary: {primary} -> Fallbacks: {', '.join(fallbacks)}",
+        '# export BYESU_API_KEY="sk-YOUR_BYESU_AUTO_TOKEN"',
+        "",
+        "model_list:",
+    ]
+    for m in chain:
+        use_native_anthropic = keep_cache and m.lower().startswith("claude-")
+        provider_prefix = "anthropic" if use_native_anthropic else "openai"
+        api_base = origin if use_native_anthropic else openai_base
+        yaml_lines.extend(
+            [
+                f"  - model_name: {m}",
+                "    litellm_params:",
+                f"      model: {provider_prefix}/{m}",
+                f"      api_base: {api_base}",
+                "      api_key: os.environ/BYESU_API_KEY",
+                f"      stream_timeout: {ttft_sec}",
+                "      timeout: 120",
+            ]
+        )
+    fallbacks_inline = "[" + ", ".join(f'"{m}"' for m in fallbacks) + "]"
+    yaml_lines.extend(
+        [
+            "",
+            "router_settings:",
+            "  routing_strategy: simple-shuffle",
+            f"  num_retries: {retries}",
+            "  allowed_fails: 2",
+            "  cooldown_time: 30",
+            f"  timeout: 120",
+            "  fallbacks:",
+            f'    - {{"{primary}": {fallbacks_inline}}}',
+            "  context_window_fallbacks:",
+            f'    - {{"{primary}": {fallbacks_inline}}}',
+        ]
+    )
+    litellm_yaml = "\n".join(yaml_lines)
+
+    # 2) Python Client (zero-dep urllib + AsyncOpenAI reference; native /v1/messages preserving 0.1x cache_control -> /v1/chat/completions fallback)
+    python_client = (
+        '#!/usr/bin/env python3\n'
+        f'"""Multi-model failover & TTFT circuit-breaker client ({preset_key} | {origin}).\n'
+        'Primary Claude calls use native /v1/messages to preserve 0.1x cache_control reads,\n'
+        'with automatic OpenAI /v1/chat/completions failover on 429/502/503/524/529 or timeout.\n'
+        '# Optional SDK usage: AsyncOpenAI(base_url="' + openai_base + '", api_key=os.environ["BYESU_API_KEY"], max_retries=' + str(retries) + ')\n'
+        '"""\n'
+        'import json\n'
+        'import os\n'
+        'import random\n'
+        'import time\n'
+        'import urllib.error\n'
+        'import urllib.request\n\n'
+        f'ORIGIN = {json.dumps(origin)}\n'
+        f'PRIMARY_MODEL = {json.dumps(primary)}\n'
+        f'FALLBACK_MODELS = {json.dumps(fallbacks)}\n'
+        f'TTFT_TIMEOUT_S = {ttft_sec}\n'
+        f'MAX_RETRIES = {retries}\n'
+        f'PRESERVE_PROMPT_CACHE = {keep_cache}\n'
+        'RETRYABLE_STATUSES = {429, 502, 503, 524, 529}\n\n\n'
+        'def call_with_failover(system_prompt: str, user_prompt: str, max_output_tokens: int = 1024, api_key: str = ""):\n'
+        '    key = api_key or os.environ.get("BYESU_API_KEY") or os.environ.get("API_KEY") or ""\n'
+        '    if not key:\n'
+        '        raise RuntimeError("Export BYESU_API_KEY=sk-... before calling.")\n'
+        '    models = [PRIMARY_MODEL] + list(FALLBACK_MODELS)\n'
+        '    last_err = None\n\n'
+        '    for model in models:\n'
+        '        use_messages = PRESERVE_PROMPT_CACHE and model.lower().startswith("claude-")\n'
+        '        url = f"{ORIGIN}/v1/messages" if use_messages else f"{ORIGIN}/v1/chat/completions"\n'
+        '        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}\n'
+        '        if use_messages:\n'
+        '            headers["anthropic-version"] = "2023-06-01"\n'
+        '            sys_blocks = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}] if system_prompt else []\n'
+        '            payload = {"model": model, "max_tokens": max_output_tokens, "system": sys_blocks, "messages": [{"role": "user", "content": user_prompt}]}\n'
+        '        else:\n'
+        '            msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [{"role": "user", "content": user_prompt}]\n'
+        '            payload = {"model": model, "max_completion_tokens": max_output_tokens, "messages": msgs}\n\n'
+        '        for attempt in range(MAX_RETRIES + 1):\n'
+        '            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)\n'
+        '            try:\n'
+        '                with urllib.request.urlopen(req, timeout=TTFT_TIMEOUT_S) as resp:\n'
+        '                    data = json.loads(resp.read().decode("utf-8"))\n'
+        '                    if use_messages:\n'
+        '                        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")\n'
+        '                    else:\n'
+        '                        text = data["choices"][0]["message"]["content"]\n'
+        '                    return {"served_model": model, "wire_protocol": "anthropic_messages" if use_messages else "openai_chat", "text": text, "usage": data.get("usage", {})}\n'
+        '            except urllib.error.HTTPError as exc:\n'
+        '                last_err = f"{model} HTTP {exc.code}"\n'
+        '                if exc.code not in RETRYABLE_STATUSES:\n'
+        '                    break\n'
+        '            except Exception as exc:\n'
+        '                last_err = f"{model} {type(exc).__name__}: {exc}"\n'
+        '            if attempt < MAX_RETRIES:\n'
+        '                backoff = min(4.0, 0.35 * (2 ** attempt)) + random.uniform(0.05, 0.25)\n'
+        '                time.sleep(backoff)\n\n'
+        '    raise RuntimeError(f"All failover routes exhausted ({models}); last_error={last_err}")\n'
+    )
+
+    # 3) TypeScript fetch (AbortController TTFT deadline + exponential backoff with jitter)
+    ts_preserve = "true" if keep_cache else "false"
+    typescript_fetch = (
+        f"// Multi-model failover & AbortController TTFT deadline router ({preset_key} | {origin})\n"
+        f"const ORIGIN = {json.dumps(origin)};\n"
+        f"const MODEL_CHAIN = {json.dumps(chain)} as const;\n"
+        f"const TTFT_TIMEOUT_MS = {ttft_ms};\n"
+        f"const MAX_RETRIES = {retries};\n"
+        f"const PRESERVE_PROMPT_CACHE = {ts_preserve};\n"
+        "const RETRYABLE = new Set([429, 502, 503, 524, 529]);\n\n"
+        "const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));\n\n"
+        "export async function generateWithFailover(\n"
+        "  systemPrompt: string,\n"
+        "  userPrompt: string,\n"
+        "  apiKey = process.env.BYESU_API_KEY ?? \"\",\n"
+        "  maxOutputTokens = 1024,\n"
+        ") {\n"
+        "  if (!apiKey) throw new Error(\"Missing BYESU_API_KEY\");\n"
+        "  let lastError = \"unknown\";\n\n"
+        "  for (const model of MODEL_CHAIN) {\n"
+        "    const useMessages = PRESERVE_PROMPT_CACHE && model.toLowerCase().startsWith(\"claude-\");\n"
+        "    const url = useMessages ? `${ORIGIN}/v1/messages` : `${ORIGIN}/v1/chat/completions`;\n"
+        "    const headers: Record<string, string> = {\n"
+        "      Authorization: `Bearer ${apiKey}`,\n"
+        "      \"Content-Type\": \"application/json\",\n"
+        "      ...(useMessages ? { \"anthropic-version\": \"2023-06-01\" } : {}),\n"
+        "    };\n"
+        "    const body = useMessages\n"
+        "      ? {\n"
+        "          model,\n"
+        "          max_tokens: maxOutputTokens,\n"
+        "          system: systemPrompt\n"
+        "            ? [{ type: \"text\", text: systemPrompt, cache_control: { type: \"ephemeral\" } }]\n"
+        "            : undefined,\n"
+        "          messages: [{ role: \"user\", content: userPrompt }],\n"
+        "        }\n"
+        "      : {\n"
+        "          model,\n"
+        "          max_completion_tokens: maxOutputTokens,\n"
+        "          messages: [\n"
+        "            ...(systemPrompt ? [{ role: \"system\", content: systemPrompt }] : []),\n"
+        "            { role: \"user\", content: userPrompt },\n"
+        "          ],\n"
+        "        };\n\n"
+        "    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {\n"
+        "      const controller = new AbortController();\n"
+        "      const ttftTimer = setTimeout(() => controller.abort(new Error(`TTFT deadline ${TTFT_TIMEOUT_MS}ms exceeded`)), TTFT_TIMEOUT_MS);\n"
+        "      try {\n"
+        "        const res = await fetch(url, {\n"
+        "          method: \"POST\",\n"
+        "          headers,\n"
+        "          body: JSON.stringify(body),\n"
+        "          signal: controller.signal,\n"
+        "        });\n"
+        "        clearTimeout(ttftTimer);\n"
+        "        if (!res.ok) {\n"
+        "          lastError = `${model} HTTP ${res.status}`;\n"
+        "          if (!RETRYABLE.has(res.status)) break;\n"
+        "        } else {\n"
+        "          const data: any = await res.json();\n"
+        "          const text = useMessages\n"
+        "            ? (data.content ?? []).filter((b: any) => b.type === \"text\").map((b: any) => b.text).join(\"\")\n"
+        "            : data.choices?.[0]?.message?.content ?? \"\";\n"
+        "          return { servedModel: model, wireProtocol: useMessages ? \"anthropic_messages\" : \"openai_chat\", text, usage: data.usage };\n"
+        "        }\n"
+        "      } catch (err: any) {\n"
+        "        clearTimeout(ttftTimer);\n"
+        "        lastError = `${model} ${err?.message ?? String(err)}`;\n"
+        "      }\n"
+        "      if (attempt < MAX_RETRIES) {\n"
+        "        const jitterMs = Math.floor(Math.random() * 200) + 50;\n"
+        "        await sleep(Math.min(4000, 350 * 2 ** attempt) + jitterMs);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  throw new Error(`Failover chain exhausted (${MODEL_CHAIN.join(\" -> \")}): ${lastError}`);\n"
+        "}\n"
+    )
+
+    return {
+        "preset": preset_key,
+        "preset_summary": spec["summary"],
+        "region": reg,
+        "origin": origin,
+        "anthropic_native_base_url": origin,
+        "openai_compatible_base_url": openai_base,
+        "primary_model": primary,
+        "fallback_models": fallbacks,
+        "model_chain": chain,
+        "ttft_timeout_ms": ttft_ms,
+        "max_retries": retries,
+        "preserve_prompt_cache": keep_cache,
+        "retryable_http_statuses": retryable_statuses,
+        "litellm_yaml": litellm_yaml,
+        "python_client": python_client,
+        "typescript_fetch": typescript_fetch,
+    }
+
+
 def build_gateway_endpoints_resource():
     return {
         "gateway": "byesu",
@@ -2148,6 +2717,27 @@ def call_tool(name, args):
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 
+    if name == "estimate_multimodal_4k_batch":
+        res = estimate_multimodal_4k_batch(
+            width=args.get("width", 2048),
+            height=args.get("height", 2048),
+            image_count=args.get("image_count", 1000),
+            vision_turns=args.get("vision_turns", 1),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if name == "generate_failover_router_config":
+        res = generate_failover_router_config(
+            preset=args.get("preset", "coding_agent_ha"),
+            primary_model=args.get("primary_model"),
+            fallback_models=args.get("fallback_models"),
+            ttft_timeout_ms=args.get("ttft_timeout_ms", 6000),
+            max_retries=args.get("max_retries", 2),
+            preserve_prompt_cache=args.get("preserve_prompt_cache", True),
+            region=args.get("region", "global"),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
     if name == "validate_strict_json_schema":
         raw_schema = args.get("schema")
         if isinstance(raw_schema, dict):
@@ -2266,7 +2856,212 @@ def handle_request(req):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-def main():
+_CI_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+}
+_CI_SKIP_FILES = {"deprecations-2026.json"}
+_CI_ALLOWED_EXTS = {
+    ".yaml",
+    ".yml",
+    ".json",
+    ".toml",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".mjs",
+    ".go",
+    ".rs",
+    ".sh",
+}
+_CI_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _is_ci_scannable_filename(fname: str) -> bool:
+    if fname in _CI_SKIP_FILES:
+        return False
+    if fname.startswith(".env"):
+        return True
+    _, ext = os.path.splitext(fname)
+    return ext.lower() in _CI_ALLOWED_EXTS
+
+
+def _gha_escape(msg: str) -> str:
+    return str(msg).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def collect_ci_scan_files(scan_path: str):
+    abs_target = os.path.abspath(scan_path)
+    if not os.path.exists(abs_target):
+        raise FileNotFoundError(f"Scan path does not exist: {scan_path}")
+
+    cwd = os.path.abspath(os.getcwd())
+    if abs_target == cwd or abs_target.startswith(cwd + os.sep):
+        rel_base = cwd
+    else:
+        rel_base = abs_target if os.path.isdir(abs_target) else os.path.dirname(abs_target)
+
+    collected = []
+
+    def _read_candidate(full_path: str):
+        try:
+            if os.path.getsize(full_path) > _CI_MAX_FILE_BYTES:
+                return
+            with open(full_path, "rb") as fh:
+                raw = fh.read()
+            if b"\x00" in raw[:4096]:
+                return
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            return
+        rel = os.path.relpath(full_path, rel_base).replace(os.sep, "/")
+        collected.append({"path": rel, "content": text})
+
+    if os.path.isfile(abs_target):
+        if os.path.basename(abs_target) not in _CI_SKIP_FILES:
+            _read_candidate(abs_target)
+        return collected
+
+    for root, dirs, files in os.walk(abs_target):
+        dirs[:] = sorted(d for d in dirs if d not in _CI_SKIP_DIRS)
+        for fname in sorted(files):
+            if _is_ci_scannable_filename(fname):
+                _read_candidate(os.path.join(root, fname))
+    return collected
+
+
+def _matches_schema_glob(rel_path: str, pattern: str) -> bool:
+    norm_pat = pattern.strip().replace("\\", "/")
+    if not norm_pat:
+        return False
+    base = os.path.basename(rel_path)
+    if fnmatch.fnmatch(rel_path, norm_pat) or fnmatch.fnmatch(base, norm_pat):
+        return True
+    if "**/" in norm_pat:
+        collapsed = norm_pat.replace("**/", "")
+        if fnmatch.fnmatch(rel_path, collapsed) or fnmatch.fnmatch(base, collapsed):
+            return True
+    return False
+
+
+def run_ci_scan(
+    scan_path: str,
+    strict: bool = False,
+    json_output: bool = False,
+    schema_glob: str = None,
+    out=None,
+    err=None,
+    github_actions: bool = None,
+) -> int:
+    out_stream = out if out is not None else sys.stdout
+    err_stream = err if err is not None else sys.stderr
+    is_gha = (
+        github_actions
+        if github_actions is not None
+        else (os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true")
+    )
+
+    files = collect_ci_scan_files(scan_path)
+    report = scan_codebase_deprecations(files=files, strict=strict)
+
+    schema_findings = []
+    if schema_glob and str(schema_glob).strip():
+        pat = str(schema_glob).strip()
+        for f_obj in files:
+            rel_path = f_obj["path"]
+            if not _matches_schema_glob(rel_path, pat):
+                continue
+            try:
+                parsed = json.loads(f_obj["content"])
+            except json.JSONDecodeError as exc:
+                schema_findings.append(
+                    {
+                        "file": rel_path,
+                        "line": exc.lineno or 1,
+                        "valid": False,
+                        "issue_count": 1,
+                        "issues": [{"path": "$", "rule": "invalid_json", "message": str(exc)}],
+                    }
+                )
+                continue
+            lint_res = lint_and_fix_strict_schema(parsed)
+            if not lint_res["valid"]:
+                schema_findings.append(
+                    {
+                        "file": rel_path,
+                        "line": 1,
+                        "valid": False,
+                        "issue_count": lint_res["issue_count"],
+                        "issues": lint_res["issues"],
+                    }
+                )
+
+    report["schema_glob"] = schema_glob
+    report["schema_findings"] = schema_findings
+    report["summary"]["schema_issues"] = len(schema_findings)
+    if strict and schema_findings:
+        report["strict_passed"] = False
+        report["exit_code"] = 1
+
+    if is_gha:
+        ann_stream = err_stream if json_output else out_stream
+        for f in report["findings"]:
+            lvl = "error" if (strict or f.get("action") in ("hard_shutdown_404", "retired_404")) else "warning"
+            repl = f.get("byesu_model") or f.get("official_replacement") or "supported replacement"
+            msg = (
+                f"[{f.get('action')}] {f.get('model')} ({f.get('vendor')}, effective {f.get('effective_date')}) "
+                f"-> migrate to {repl}"
+            )
+            ann_stream.write(f"::{lvl} file={f['file']},line={f['line']}::{_gha_escape(msg)}\n")
+        for w in report["parameter_warnings"]:
+            lvl = "error" if strict else "warning"
+            msg = f"[{w.get('trap')}] {w.get('message')}"
+            ann_stream.write(f"::{lvl} file={w['file']},line={w['line']}::{_gha_escape(msg)}\n")
+        for sf in schema_findings:
+            lvl = "error" if strict else "warning"
+            msg = f"[invalid_strict_json_schema] {sf['issue_count']} strict JSON Schema issue(s) in {sf['file']}"
+            ann_stream.write(f"::{lvl} file={sf['file']},line={sf['line']}::{_gha_escape(msg)}\n")
+        ann_stream.flush()
+
+    if json_output:
+        out_stream.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        out_stream.flush()
+    else:
+        s = report["summary"]
+        status_word = "FAIL" if report["exit_code"] != 0 else "PASS"
+        out_stream.write(
+            f"[byesu-mcp v{SERVER_INFO['version']} CI Audit] {status_word} | "
+            f"scanned={report['scanned_files']} files | "
+            f"retired_404={s['hard_shutdown_or_retired_404']} | "
+            f"silent_reroute={s['silent_reroute']} | "
+            f"param_traps={s['parameter_warnings']} | "
+            f"schema_issues={s['schema_issues']}\n"
+        )
+        for f in report["findings"]:
+            repl = f.get("byesu_model") or f.get("official_replacement") or "see docs"
+            out_stream.write(
+                f"  - {f['file']}:{f['line']} [{f['action']} {f['effective_date']}] "
+                f"{f['model']} -> {repl}\n"
+            )
+        for w in report["parameter_warnings"]:
+            out_stream.write(f"  - {w['file']}:{w['line']} [{w['trap']}] {w['message']}\n")
+        for sf in schema_findings:
+            out_stream.write(
+                f"  - {sf['file']}:{sf['line']} [invalid_strict_json_schema] "
+                f"{sf['issue_count']} strict schema issue(s)\n"
+            )
+        out_stream.flush()
+
+    return int(report["exit_code"])
+
+
+def serve_stdio():
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -2279,7 +3074,56 @@ def main():
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
+    return 0
+
+
+def main(argv=None):
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    if not args_list or args_list == ["--stdio"]:
+        return serve_stdio()
+
+    parser = argparse.ArgumentParser(
+        prog="byesu-mcp",
+        description="Zero-dependency MCP server (stdio) and CI repository deprecation & strict schema auditor.",
+    )
+    parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="Run Model Context Protocol JSON-RPC 2.0 server over stdin/stdout (default when no flags given).",
+    )
+    parser.add_argument(
+        "--ci-scan",
+        metavar="PATH",
+        help="Recursively scan directory or file for 2026-2027 retired/rerouted LLM model IDs and parameter traps.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 when retired/rerouted models, parameter traps, or strict schema violations are found.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON audit report on stdout.",
+    )
+    parser.add_argument(
+        "--schema-glob",
+        metavar="PATTERN",
+        default=None,
+        help="Optional glob pattern (e.g. '*schema*.json') to lint matched JSON files for OpenAI/Claude strict mode.",
+    )
+    parser.add_argument("--version", action="version", version=SERVER_INFO["version"])
+    parsed = parser.parse_args(args_list)
+
+    if parsed.ci_scan:
+        return run_ci_scan(
+            scan_path=parsed.ci_scan,
+            strict=parsed.strict,
+            json_output=parsed.json,
+            schema_glob=parsed.schema_glob,
+        )
+    return serve_stdio()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
