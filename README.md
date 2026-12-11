@@ -1,5 +1,7 @@
 # byesu-mcp: 15-Tool LLM Benchmarks, Strict JSON Schema Fixer, Deprecation CI Action & Claude Code Doctor MCP Server
 
+**English** · [Русский](./README.ru.md) · [فارسی](./README.fa.md) · [Engineering Hub (`amdmsz.github.io`)](https://amdmsz.github.io/)
+
 > **Key Takeaways (Verified December 2026)**
 > - **Official MCP Registry ID `io.github.amdmsz/byesu-mcp` (`v0.6.1`)**: Pure Python 3.9+ standard-library package (`0` external runtime dependencies, `0` API keys required) shipping **15 read-only MCP tools**, **3 MCP Resources**, **3 MCP Prompts**, a **Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.6.1`), and an **Installable Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp`).
 > - **Weekly CC BY 4.0 real-traffic telemetry (`55` models, `>= 500` requests/model)**: Queries live `TTFT p50/p95`, tail spread, success rate, and output `tok/s` (`claude-opus-5-5` `1.86 s` p50 / `5.17 s` p95, `gpt-6.2-sol` `4.30 s` p50 / `19.59 s` p95, `gemini-4-neon` `6.55 s` p50 vs `gemini-4-carbon` `14.21 s` p50) with embedded offline fallback snapshots.
